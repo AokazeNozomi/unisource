@@ -143,7 +143,7 @@ jobs:
 
       - name: Setup Gradle (Tachi JVM worker)
         if: runner.os == 'Linux'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 9.8.1
 
