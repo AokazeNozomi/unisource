@@ -1,0 +1,37 @@
+import 'package:http/http.dart' as http;
+import 'package:mangayomi_plugin_loader/src/host/dom_document.dart';
+import 'package:mangayomi_plugin_loader/src/host/extractors/hls_playlist.dart';
+import 'package:mangayomi_plugin_loader/src/host/js_unpacker.dart';
+import 'package:mangayomi_plugin_loader/src/host/text_helpers.dart';
+import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
+
+/// StreamWish video extractor (`streamWishExtractor`).
+Future<List<MVideo>> extractStreamWish(MangayomiExtractorContext ctx, String url, String prefix) async {
+  try {
+    final http.Response res = await ctx.get(url);
+    final doc = MDocument.parse(res.body);
+    String script = res.body;
+    for (final MElement el in doc.select('script')) {
+      if (el.text.contains('eval(function(p,a,c,k,e,d)')) {
+        final String unpacked = MangayomiJsUnpacker.unpackJsAndCombine(el.text);
+        if (unpacked.isNotEmpty) {
+          script = unpacked;
+          break;
+        }
+      }
+    }
+    final RegExpMatch? match = RegExp(r'''file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']''').firstMatch(script);
+    final String m3u8 =
+        match?.group(1) ??
+        MangayomiTextHelpers.substringBefore(MangayomiTextHelpers.substringAfter(script, 'file:"'), '"');
+    if (!m3u8.startsWith('http')) return const <MVideo>[];
+    final Uri uri = Uri.parse(url);
+    final headers = <String, String>{
+      'Referer': url,
+      'Origin': '${uri.scheme}://${uri.host}',
+    };
+    return await ctx.extractHlsVariants(m3u8, prefix: prefix.isEmpty ? 'StreamWish' : prefix, headers: headers);
+  } on Object {
+    return const <MVideo>[];
+  }
+}

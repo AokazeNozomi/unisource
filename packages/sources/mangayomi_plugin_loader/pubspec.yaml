@@ -1,0 +1,44 @@
+name: mangayomi_plugin_loader
+description: >-
+  Mangayomi source host: QuickJS-ng (JavaScript) and d4rt (Dart) runtimes with
+  full Mangayomi API support (manga, anime, novel, games), catalog parsing,
+  admission, DOM/XPath, crypto, extractors, and BrowserPort integration.
+version: 0.0.1
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+resolution: workspace
+
+dependencies:
+  archive: ^4.0.0
+  convert: ^3.1.0
+  crypto: ^3.0.7
+  d4rt: ^0.2.6
+  html: ^0.15.6
+  http: ^1.2.0
+  intl: ^0.20.2
+  js_packer: ^0.0.6
+  js_source_runtime:
+    path: ../js_source_runtime
+  meta: ^1.12.0
+  path: ^1.9.0
+  pointycastle: ^4.0.0
+  pseudom: ^1.0.1
+  quickjs:
+    path: ../../engines/quickjs
+  source_runtime:
+    path: ../source_runtime
+  xml: ^7.0.0
+  xpath_selector_html_parser: ^3.0.1
+
+  xpath_selector: any
+dev_dependencies:
+  app_lints:
+    path: ../../dev/app_lints
+  checks: ^0.3.0
+  source_runtime_testing:
+    path: ../../dev/source_runtime_testing
+  test: ^1.24.0

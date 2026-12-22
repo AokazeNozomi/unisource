@@ -1,0 +1,40 @@
+# Dart / Flutter / Pub
+.dart_tool/
+.packages
+.pub/
+.pub-cache/
+build/
+**/build/
+coverage/
+*.iml
+.idea/
+.vscode/
+
+# Gradle (tools/tachi-source-runner)
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+local.properties
+
+# Native / Rust / iOS / TeaVM build artifacts
+/packages/engines/scraper/rust/target/
+/packages/platforms/desktop_webview/helper/target/
+/packages/engines/jsoup/tool/teavm/target/
+/tools/tachi-source-runner/ios/build*/
+/packages/platforms/source_runtime_ios/runtime/*
+!/packages/platforms/source_runtime_ios/runtime/.gitignore
+!/packages/platforms/source_runtime_ios/runtime/README.md
+
+# OS / Misc
+.DS_Store
+Thumbs.db
+__pycache__/
+custom_lint.log
+
+# Compiled test fixtures (must be built from raw source before running tests)
+fixtures/source_captures/tachi-android/android-fixtures/
+packages/sources/aidoku_plugin_loader/test/aidoku/fixtures/*.aix
+packages/sources/aidoku_plugin_loader/test/aidoku/fixtures/*/Payload/*.wasm
+tools/tachi-source-runner/android/fixtures/*.p12
+tools/tachi-source-runner/gradle/wrapper/gradle-wrapper.jar

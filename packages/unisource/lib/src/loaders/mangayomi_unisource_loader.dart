@@ -1,0 +1,233 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
+import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource/src/loaders/trust_gate.dart';
+
+/// Unified [UnisourceLoader] for Mangayomi JS and Dart multi-content
+/// repositories (`manga`, `anime`, `novel`, `game`).
+final class MangayomiUnisourceLoader extends UnisourceLoader {
+  MangayomiUnisourceLoader({
+    required this.client,
+    required ArtifactCache artifacts,
+    http.Client? siteClient,
+    BrowserPort? browserPort,
+    Duration? interactionTimeout,
+    JsRuntimeLimits? limits,
+    BackgroundGate? gate,
+    void Function(String line)? onLog,
+    void Function(String secret)? onSecret,
+    UnisourceTrustGate trust = const AllowAllTrustGate(),
+    this.itemTypes = const <MangayomiItemType>[MangayomiItemType.manga],
+    super.cache,
+    super.settingsFor,
+    super.onSettings,
+  }) {
+    _rawProvider = MangayomiSourceProvider(
+      client: client,
+      siteClient: siteClient,
+      cache: artifacts,
+      browserPort: browserPort,
+      interactionTimeout: interactionTimeout,
+      limits: limits,
+      onLog: onLog,
+      onSecret: onSecret,
+      trust: (Uri key, String fingerprint) => trust.check(ecosystem, key, fingerprint),
+    );
+    _openProvider = gate == null ? _rawProvider : gate.provider(_rawProvider);
+  }
+
+  final http.Client client;
+  final List<MangayomiItemType> itemTypes;
+  late final MangayomiSourceProvider _rawProvider;
+  late final SourceProvider _openProvider;
+
+  @override
+  String get ecosystem => 'mangayomi';
+
+  static ContentKind contentKindFor(MangayomiItemType type) => switch (type) {
+    MangayomiItemType.manga => ContentKind.manga,
+    MangayomiItemType.anime => ContentKind.anime,
+    MangayomiItemType.novel => ContentKind.novel,
+    MangayomiItemType.game => ContentKind.game,
+  };
+
+  @override
+  Future<List<UnisourceCatalogEntry>> fetchCatalogs(
+    List<String> repositoryUrls, {
+    void Function(String warning)? onWarning,
+    CancellationToken? cancel,
+  }) async {
+    final entries = <UnisourceCatalogEntry>[];
+    for (final url in repositoryUrls) {
+      if (cancel?.isCancelled ?? false) break;
+      final Uri uri = Uri.parse(url);
+      for (final MangayomiItemType itemType in itemTypes) {
+        if (cancel?.isCancelled ?? false) break;
+        final SourceOutcome<MangayomiCatalog> catalog = await _rawProvider.fetchCatalog(
+          uri,
+          itemType: itemType,
+          cancel: cancel,
+        );
+        switch (catalog) {
+          case SourceFailed<MangayomiCatalog>(:final SourceFailure failure):
+            onWarning?.call('Failed to fetch Mangayomi ${itemType.wire} catalog $url: ${failure.message}');
+          case SourceSuccess<MangayomiCatalog>(:final MangayomiCatalog value):
+            for (final MangayomiCatalogEntry item in value.entries) {
+              entries.add(_toCatalogEntry(item));
+            }
+        }
+      }
+    }
+    return entries;
+  }
+
+  static UnisourceCatalogEntry _toCatalogEntry(MangayomiCatalogEntry item) => UnisourceCatalogEntry(
+    id: item.packageId,
+    name: item.name,
+    ecosystem: 'mangayomi',
+    version: item.version.startsWith('v') ? item.version : 'v${item.version}',
+    cacheKey: 'mangayomi:${item.repository}:${item.sourceId}:${item.version}',
+    languages: <String>[item.lang],
+    contentKinds: <ContentKind>{contentKindFor(item.itemType)},
+    contentRating: item.contentRating,
+    iconUrl: item.iconUrl,
+    repositoryUrl: item.repository.toString(),
+    apiFamily: item.language.wire,
+    sourceIds: <String>[item.sourceId],
+    extra: <String, Object?>{
+      'sourceId': item.sourceId,
+      'sourceCodeUrl': item.sourceCodeUrl.toString(),
+      'itemType': item.itemType.wire,
+      'rawVersion': item.version,
+    },
+  );
+
+  MangayomiCatalogEntry? _resolveEntry(UnisourceCatalogEntry entry) => _rawProvider.entryFor(entry.id);
+
+  @override
+  Future<SourceOutcome<Uint8List>> downloadArtifact(
+    UnisourceCatalogEntry entry, {
+    CancellationToken? cancel,
+  }) async {
+    final MangayomiCatalogEntry? resolved = _resolveEntry(entry);
+    if (resolved != null) return _rawProvider.downloadSource(resolved);
+    final Object? rawUrl = entry.extra['sourceCodeUrl'];
+    if (rawUrl is! String || rawUrl.isEmpty) {
+      return SourceFailed<Uint8List>(
+        UnsupportedApiFailure('Mangayomi catalog entry "${entry.id}" is missing sourceCodeUrl'),
+      );
+    }
+    try {
+      final http.Response response = await client.get(Uri.parse(rawUrl));
+      if (response.statusCode != 200) {
+        return SourceFailed<Uint8List>(SourceErrorFailure('Download of $rawUrl failed: HTTP ${response.statusCode}'));
+      }
+      return SourceSuccess<Uint8List>(Uint8List.fromList(response.bodyBytes));
+    } on Exception catch (e) {
+      return SourceFailed<Uint8List>(SourceErrorFailure('Download of $rawUrl failed: $e'));
+    }
+  }
+
+  @override
+  Future<SourceOutcome<List<UnisourceSession>>> openArtifact(
+    UnisourceCatalogEntry entry,
+    Uint8List bytes,
+    SettingsSnapshot settings, {
+    CancellationToken? cancel,
+  }) async {
+    final MangayomiCatalogEntry? resolved = _resolveEntry(entry);
+    if (resolved == null) {
+      return SourceFailed<List<UnisourceSession>>(
+        UnsupportedApiFailure('Mangayomi entry "${entry.id}" must be fetched via fetchCatalogs before opening'),
+      );
+    }
+    return _rawProvider
+        .admit(resolved, bytes)
+        .andThen((MangayomiAdmittedArtifact admitted) => _openAdmitted(entry, admitted, settings, cancel));
+  }
+
+  Future<SourceOutcome<List<UnisourceSession>>> _openAdmitted(
+    UnisourceCatalogEntry entry,
+    MangayomiAdmittedArtifact admitted,
+    SettingsSnapshot settings,
+    CancellationToken? cancel,
+  ) async {
+    switch (await _openProvider.openPackage(admitted, settings, cancel: cancel)) {
+      case SourceFailed<SourcePackage>(:final SourceFailure failure):
+        admitted.lease.release();
+        return SourceFailed<List<UnisourceSession>>(failure);
+      case SourceSuccess<SourcePackage>(value: final SourcePackage package):
+        Future<void>? closing;
+        Future<void> closeAll() => closing ??= () async {
+          await package.close();
+          admitted.lease.release();
+        }();
+        return SourceSuccess<List<UnisourceSession>>(<UnisourceSession>[
+          for (final SourceSession session in package.sessions) _adaptSession(entry, session, closeAll),
+        ]);
+    }
+  }
+
+  UnisourceSession _adaptSession(
+    UnisourceCatalogEntry entry,
+    SourceSession session,
+    Future<void> Function() onClose,
+  ) {
+    final ContentKind kind = session is MangayomiSourceSession
+        ? contentKindFor(session.itemType)
+        : (entry.contentKinds.isEmpty ? ContentKind.manga : entry.contentKinds.first);
+    return SourceSessionAdapter(
+      session,
+      contentKinds: <ContentKind>{kind},
+      language: entry.languages.isEmpty ? null : entry.languages.first,
+      onClose: onClose,
+      unitContentFetcher: session is MangayomiSourceSession
+          ? (ItemRef item, ContentUnit unit, {CancellationToken? cancel}) =>
+                _fetchMangayomiUnitContent(session, item, unit, cancel: cancel)
+          : null,
+    );
+  }
+
+  Future<SourceOutcome<UnitContent>> _fetchMangayomiUnitContent(
+    MangayomiSourceSession session,
+    ItemRef item,
+    ContentUnit unit, {
+    CancellationToken? cancel,
+  }) async {
+    final String unitUrl = (unit.context['url'] as String?) ?? unit.url ?? unit.unitId;
+    return switch (session.itemType) {
+      MangayomiItemType.anime => (await session.fetchVideos(unitUrl, cancel: cancel)).map(
+        (List<MVideo> videos) => StreamListContent(
+          streams: <MediaStream>[
+            for (final MVideo v in videos)
+              MediaStream(
+                url: v.url,
+                quality: v.quality,
+                originalUrl: v.originalUrl,
+                headers: v.headers ?? const <String, String>{},
+                subtitles: <MediaTrack>[
+                  for (final MTrack t in v.subtitles ?? const <MTrack>[])
+                    if ((t.file ?? '').isNotEmpty) MediaTrack(url: t.file!, label: t.label),
+                ],
+                audioTracks: <MediaTrack>[
+                  for (final MTrack t in v.audios ?? const <MTrack>[])
+                    if ((t.file ?? '').isNotEmpty) MediaTrack(url: t.file!, label: t.label),
+                ],
+              ),
+          ],
+        ),
+      ),
+      MangayomiItemType.novel => (await session.fetchHtmlContent(unit.title ?? '', unitUrl, cancel: cancel)).map(
+        (String html) => TextContent(body: html),
+      ),
+      MangayomiItemType.manga || MangayomiItemType.game => (await session.fetchChapterPages(
+        item.toNativeMangaRef(),
+        unit.toNativeChapter(),
+        cancel: cancel,
+      )).map(PageListContent.fromChapterPageList),
+    };
+  }
+}

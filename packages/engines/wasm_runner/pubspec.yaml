@@ -1,0 +1,16 @@
+name: wasm_runner
+description: Abstract WASM runner interface for pluggable runtimes.
+version: 0.0.1
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+resolution: workspace
+
+dependencies: {}
+
+dev_dependencies:
+  app_lints:
+    path: ../../dev/app_lints
