@@ -67,7 +67,7 @@ dev_dependencies:
   checks: ^0.3.0
   flutter_test:
     sdk: flutter
-  melos: ^7.4.0
+  melos: ^8.11.1
   source_runtime_testing:
     path: packages/dev/source_runtime_testing
 
