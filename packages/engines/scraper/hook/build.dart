@@ -185,9 +185,15 @@ Future<Uri> _cargoBuild({
     await _ensureRustTarget(cargoExe, target);
   }
 
+  final String targetDir =
+      env['CARGO_TARGET_DIR'] ??
+      (Platform.isWindows
+          ? '${Directory.systemTemp.path}${Platform.pathSeparator}unisource_scraper_target'
+          : '${cargoDir.path}${Platform.pathSeparator}target');
+
   final ProcessResult result = await Process.run(
     cargoExe,
-    ['build', '--release', '--target', target],
+    ['build', '--release', '--target', target, '--target-dir', targetDir],
     workingDirectory: cargoDir.path,
     environment: env,
   );
@@ -200,7 +206,7 @@ Future<Uri> _cargoBuild({
 
   // Copy the built library to the cache.
   final builtLib = File(
-    '${cargoDir.path}${Platform.pathSeparator}target${Platform.pathSeparator}$target${Platform.pathSeparator}release${Platform.pathSeparator}$libName',
+    '$targetDir${Platform.pathSeparator}$target${Platform.pathSeparator}release${Platform.pathSeparator}$libName',
   );
   if (!builtLib.existsSync()) {
     throw StateError(
