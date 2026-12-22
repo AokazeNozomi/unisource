@@ -16,11 +16,11 @@ environment:
 resolution: workspace
 
 dependencies:
-  code_assets: ^1.0.0
+  code_assets: ^2.2.0
   ffi: ^2.2.0
   flutter:
     sdk: flutter
-  hooks: ^1.0.0
+  hooks: ^2.2.0
   meta: ^1.16.0
   source_runtime:
     path: ../../sources/source_runtime
