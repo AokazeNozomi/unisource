@@ -22,7 +22,7 @@ apksig = "9.5.1"
 # ThexXTURBOXx/dex2jar (maintained fork), Apache-2.0.
 dex2jar = "2.4.39"
 junit = "5.13.4"
-bouncycastle = "1.82"
+bouncycastle = "1.87"
 
 [libraries]
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
