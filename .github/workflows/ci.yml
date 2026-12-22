@@ -136,7 +136,7 @@ jobs:
 
       - name: Setup Java JDK (Tachi JVM worker)
         if: runner.os == 'Linux'
-        uses: actions/setup-java@387ac29b308b003ca37ba93a6cab5eb57c8f5f93 # v4.0.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
           java-version: "21"
