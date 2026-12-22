@@ -11,7 +11,7 @@
 kotlin = "2.4.10"
 coroutines = "1.11.0"
 serialization = "1.11.0"
-okhttp = "5.4.0"
+okhttp = "5.5.1"
 zstd-kmp = "0.4.0"
 jsoup = "1.22.2"
 # mihonapp/injekt at 91edab2317 (JitPack), the DI library extensions-lib 1.6 links against.
