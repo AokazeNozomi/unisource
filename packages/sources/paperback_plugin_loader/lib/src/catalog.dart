@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:paperback_plugin_loader/src/admission.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// One source listed in a Paperback repository's `versioning.json`.
 final class PaperbackCatalogEntry {

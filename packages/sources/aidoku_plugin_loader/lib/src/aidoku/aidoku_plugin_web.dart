@@ -1,4 +1,3 @@
-// ignore_for_file: avoid_print
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
@@ -51,6 +50,7 @@ final class AidokuPlugin extends AidokuPluginBase {
     Uint8List aixBytes, {
     Map<String, dynamic>? defaults,
     http.Client? httpClient,
+    void Function(String line)? onLog,
   }) async {
     if (httpClient != null) {
       throw UnsupportedError('AidokuPlugin.fromAix(httpClient:) is not supported on the web');
@@ -105,7 +105,8 @@ final class AidokuPlugin extends AidokuPluginBase {
           if (decoded != null) plugin.emitPartialResult(decoded);
         }
       } else if (type == 'log') {
-        print(msg['message'] as String? ?? '');
+        final message = msg['message'] as String?;
+        if (message != null) onLog?.call(message);
       }
     });
 

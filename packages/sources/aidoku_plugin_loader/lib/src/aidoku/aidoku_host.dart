@@ -37,7 +37,7 @@ Map<String, Map<String, Function>> buildAidokuHostImports(
     asyncSleep: asyncSleep,
     onRateLimitSet: onRateLimitSet,
     onLog: onLog,
-    joup: jsoup,
+    jsoup: jsoup,
   );
 
   return <String, Map<String, Function>>{

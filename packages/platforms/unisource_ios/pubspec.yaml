@@ -1,0 +1,55 @@
+name: unisource_ios
+description: >-
+  Flutter federated iOS implementation of unisource_flutter: embedded
+  interpreter-only Zero JVM via build hooks and FFIgen, local Tachi backend,
+  Aidoku backend, and mobile WebView host wiring.
+version: 0.1.0
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0 <4.0.0"
+resolution: workspace
+
+platforms:
+  ios:
+
+dependencies:
+  aidoku_plugin_loader:
+    path: ../../sources/aidoku_plugin_loader
+  code_assets: ^1.0.0
+  ffi: ^2.2.0
+  flutter:
+    sdk: flutter
+  hooks: ^1.0.0
+  meta: ^1.16.0
+  path: ^1.9.0
+  tachi_plugin_loader:
+    path: ../../sources/tachi_plugin_loader
+  unisource_api:
+    path: ../../unisource_api
+  unisource_platform_interface:
+    path: ../../unisource_platform_interface
+  unisource_runner:
+    path: ../../unisource_runner
+
+dev_dependencies:
+  app_lints:
+    path: ../../dev/app_lints
+  checks: ^0.3.0
+  ffigen: ^20.1.1
+  flutter_test:
+    sdk: flutter
+  logging: ^1.2.0
+
+flutter:
+  assets:
+    - runtime/
+    - notices/
+  plugin:
+    implements: unisource_flutter
+    platforms:
+      ios:
+        dartPluginClass: UnisourceIos

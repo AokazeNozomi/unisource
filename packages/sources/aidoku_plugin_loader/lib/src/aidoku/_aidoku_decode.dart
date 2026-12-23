@@ -315,7 +315,9 @@ Chapter decodeChapter(PostcardReader r) {
     title: title,
     chapterNumber: chapterNum,
     volumeNumber: volumeNum,
-    dateUploaded: dateUploadedSecs != null ? DateTime.fromMillisecondsSinceEpoch(dateUploadedSecs * 1000) : null,
+    dateUploaded: dateUploadedSecs != null
+        ? DateTime.fromMillisecondsSinceEpoch(dateUploadedSecs * 1000, isUtc: true)
+        : null,
     scanlators: scanlators ?? <String>[],
     language: language,
     url: url,

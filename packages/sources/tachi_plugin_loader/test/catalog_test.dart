@@ -5,10 +5,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:checks/checks.dart';
-import 'package:source_runtime/source_contracts.dart';
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
 import 'package:tachi_plugin_loader/testing.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 void main() {
   late FixtureRepository keiyoushi;
@@ -153,6 +153,50 @@ void main() {
     test('a non-JSON index is a catalog error', () async {
       final badCatalog = TachiCatalog((Uri url) async => Uint8List.fromList(utf8.encode('<html>')));
       await check(badCatalog.fetchRepository(keiyoushiRepository)).throws<TachiCatalogException>();
+    });
+
+    test('relative artifact URLs resolve inside the repository directory without dropping the last segment', () {
+      final Map<String, Object?> e = entry();
+      e['resources'] = <String, Object?>{
+        'jarUrl': 'jar/weebcentral.jar',
+        'apkUrl': 'apk/weebcentral.apk',
+        'iconUrl': 'icon/weebcentral.png',
+      };
+      final TachiPackageListing parsed = parseTachiIndex(repository, <Object?>[e]).single;
+      check(parsed.jarUrl).equals(Uri.parse('$keiyoushiRepository/jar/weebcentral.jar'));
+      check(parsed.apkUrl).equals(Uri.parse('$keiyoushiRepository/apk/weebcentral.apk'));
+      check(parsed.iconUrl).equals(Uri.parse('$keiyoushiRepository/icon/weebcentral.png'));
+    });
+
+    test('non-string optional fields throw TachiCatalogException instead of TypeError', () {
+      check(
+        () => TachiRepository.fromJson(keiyoushiRepository, const <String, Object?>{
+          'meta': <String, Object?>{
+            'name': 'x',
+            'shortName': 123,
+            'signingKeyFingerprint': keiyoushiFingerprint,
+          },
+        }),
+      ).throws<TachiCatalogException>();
+      check(
+        () => TachiRepository.fromJson(keiyoushiRepository, const <String, Object?>{
+          'meta': <String, Object?>{
+            'name': 'x',
+            'website': true,
+            'signingKeyFingerprint': keiyoushiFingerprint,
+          },
+        }),
+      ).throws<TachiCatalogException>();
+      check(
+        () => parseTachiIndex(repository, <Object?>[
+          <String, Object?>{...entry(), 'contentWarning': 42},
+        ]),
+      ).throws<TachiCatalogException>();
+      final Map<String, Object?> badHome = entry();
+      badHome['sources'] = <Object?>[
+        <String, Object?>{'id': '2131019126180322627', 'name': 'WC', 'language': 'en', 'homeUrl': 99},
+      ];
+      check(() => parseTachiIndex(repository, <Object?>[badHome])).throws<TachiCatalogException>();
     });
   });
 }

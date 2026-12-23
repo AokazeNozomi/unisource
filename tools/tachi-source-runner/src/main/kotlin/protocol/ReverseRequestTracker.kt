@@ -33,6 +33,11 @@ class ReverseRequestTracker {
         }
     }
 
+    /** Fails a single registered reverse request (for example when its frame cannot be sent). */
+    fun fail(id: String, error: Throwable) {
+        pending.remove(id)?.future?.completeExceptionally(error)
+    }
+
     /** Fails every pending reverse request belonging to finished operation [of]. */
     fun failAllFor(of: String) {
         val it = pending.entries.iterator()

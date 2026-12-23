@@ -155,4 +155,9 @@ class WebkitShimTest {
             assertEquals(ErrorCode.CAPABILITY_UNAVAILABLE, e.code)
         }
     }
+
+    @Test
+    fun `WebViewFeature reports DOCUMENT_START_SCRIPT unsupported because WebViewCompat is absent`() {
+        assertEquals(false, androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT))
+    }
 }

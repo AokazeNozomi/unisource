@@ -20,7 +20,8 @@ Future<List<MVideo>> extractVidBom(MangayomiExtractorContext ctx, String url) as
       }
     }
     return videos;
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

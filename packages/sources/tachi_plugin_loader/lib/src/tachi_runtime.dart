@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:tachi_plugin_loader/src/artifact_store.dart';
 import 'package:tachi_plugin_loader/src/catalog.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// [SourceIdentity.ecosystem] of Tachi sources.
 const String tachiEcosystem = 'tachi';
@@ -186,7 +186,7 @@ class TachiRuntime implements SourceProvider {
         );
       }
       final SourceOutcome<Uint8List> data = bytes == null
-          ? await store.download(choice)
+          ? await store.download(choice, cancel: cancel)
           : SourceSuccess<Uint8List>(bytes);
       return data
           .andThen((Uint8List d) => store.admit(d, kind: choice.kind, version: listing.versionName))
@@ -257,6 +257,9 @@ class TachiRuntime implements SourceProvider {
     SettingsSnapshot settings,
     CancellationToken? cancel,
   ) async {
+    if (artifact.lease.isReleased) {
+      return const SourceFailed<SourcePackage>(ArtifactIncompatibleFailure('Prepared artifact lease was released'));
+    }
     final String packageId = artifact.packageId;
     final _HostedPackage? existing = _hosted[packageId];
     if (existing != null) {
@@ -265,7 +268,9 @@ class TachiRuntime implements SourceProvider {
       if (existing.artifact.input == artifact.input &&
           existing.artifact.trust == artifact.trust &&
           existing.settings.revision == settings.revision) {
-        artifact.lease.release();
+        if (!identical(existing.artifact, artifact) && !identical(existing.artifact.lease, artifact.lease)) {
+          artifact.lease.release();
+        }
         return SourceSuccess<SourcePackage>(existing.newSelection());
       }
       await _unload(

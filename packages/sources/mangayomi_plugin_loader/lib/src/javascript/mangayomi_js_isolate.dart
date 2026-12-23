@@ -16,7 +16,7 @@ import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_source.dart';
 import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Optional callback that turns an HLS playlist URL + headers into a local
 /// proxy URL for Mangayomi's `createHlsProxyUrl(url, headers)`.
@@ -34,6 +34,7 @@ final class MangayomiJsIsolateHost {
     this._toWorker,
     this._fromWorker,
     this._onExit,
+    this._exited,
     this._http,
     this._browser,
     this._extractors,
@@ -46,6 +47,7 @@ final class MangayomiJsIsolateHost {
   final SendPort _toWorker;
   final ReceivePort _fromWorker;
   final ReceivePort _onExit;
+  final Future<void> _exited;
   final MangayomiHttp _http;
   final MangayomiHostBrowser? _browser;
   final MangayomiExtractorRegistry _extractors;
@@ -57,10 +59,24 @@ final class MangayomiJsIsolateHost {
       <int, Completer<SourceOutcome<Map<String, Object?>>>>{};
   final Map<int, CancellationSource> _opCancels = <int, CancellationSource>{};
   JsInterruptToken? _interruptToken;
+  int _runningOpId = 0;
   int _nextId = 1;
   bool _closed = false;
 
+  static const Duration _closeGraceTimeout = Duration(milliseconds: 500);
+
   bool get isClosed => _closed;
+
+  /// Pauses the running operation's QuickJS deadline (e.g. while a visible
+  /// Cloudflare browser challenge is shown).
+  void pauseDeadline() {
+    if (!_closed) _toWorker.send(const <String, Object?>{'op': 'pauseDeadline'});
+  }
+
+  /// Resumes the running operation's QuickJS deadline.
+  void resumeDeadline() {
+    if (!_closed) _toWorker.send(const <String, Object?>{'op': 'resumeDeadline'});
+  }
 
   static Future<MangayomiJsIsolateHost> spawn({
     required JsRuntimeLimits limits,
@@ -74,41 +90,57 @@ final class MangayomiJsIsolateHost {
     final fromWorker = ReceivePort();
     final onExit = ReceivePort();
     final ready = Completer<SendPort>();
-    final Isolate isolate = await Isolate.spawn(
-      _workerMain,
-      <Object?>[
-        fromWorker.sendPort,
-        limits.memoryLimitBytes,
-        limits.maxStackBytes,
-        limits.operationDeadline.inMicroseconds,
-        limits.jobSlice.inMicroseconds,
-      ],
-      onExit: onExit.sendPort,
-      errorsAreFatal: false,
-      debugName: 'mangayomi-js-source-worker',
-    );
-    late final MangayomiJsIsolateHost host;
-    fromWorker.listen((Object? msg) {
-      if (msg is SendPort) {
-        if (!ready.isCompleted) ready.complete(msg);
-        return;
-      }
-      if (msg is Map<Object?, Object?>) host._onWorkerMessage(msg);
-    });
-    onExit.listen((_) => host._onWorkerExit());
-    final SendPort toWorker = await ready.future;
-    return host = MangayomiJsIsolateHost._(
-      isolate,
-      toWorker,
-      fromWorker,
-      onExit,
-      http,
-      browser,
-      extractors ?? MangayomiExtractorRegistry(),
-      hlsProxyResolver,
-      onLog,
-      onSecret,
-    );
+    final exited = Completer<void>();
+    Isolate? isolate;
+    MangayomiJsIsolateHost? host;
+    try {
+      isolate = await Isolate.spawn(
+        _workerMain,
+        <Object?>[
+          fromWorker.sendPort,
+          limits.memoryLimitBytes,
+          limits.maxStackBytes,
+          limits.operationDeadline.inMicroseconds,
+          limits.jobSlice.inMicroseconds,
+        ],
+        onExit: onExit.sendPort,
+        errorsAreFatal: false,
+        debugName: 'mangayomi-js-source-worker',
+      );
+      fromWorker.listen((Object? msg) {
+        if (msg is SendPort) {
+          if (!ready.isCompleted) ready.complete(msg);
+          return;
+        }
+        if (msg is Map<Object?, Object?>) host?._onWorkerMessage(msg);
+      });
+      onExit.listen((_) {
+        if (!exited.isCompleted) exited.complete();
+        if (!ready.isCompleted) {
+          ready.completeError(StateError('Mangayomi JS worker isolate exited before completing handshake'));
+        }
+        host?._onWorkerExit();
+      });
+      final SendPort toWorker = await ready.future;
+      return host = MangayomiJsIsolateHost._(
+        isolate,
+        toWorker,
+        fromWorker,
+        onExit,
+        exited.future,
+        http,
+        browser,
+        extractors ?? MangayomiExtractorRegistry(),
+        hlsProxyResolver,
+        onLog,
+        onSecret,
+      );
+    } on Object {
+      isolate?.kill(priority: Isolate.immediate);
+      fromWorker.close();
+      onExit.close();
+      rethrow;
+    }
   }
 
   Future<SourceOutcome<MangayomiLoadedInfo>> load({
@@ -261,9 +293,15 @@ final class MangayomiJsIsolateHost {
     }
     _opCancels.clear();
     _failPending(const CancelledFailure('Mangayomi package closed'));
-    _isolate.kill(priority: Isolate.immediate);
-    _fromWorker.close();
-    _onExit.close();
+    _toWorker.send(const <String, Object?>{'op': 'close'});
+    try {
+      await _exited.timeout(_closeGraceTimeout);
+    } on TimeoutException {
+      _isolate.kill(priority: Isolate.immediate);
+    } finally {
+      _fromWorker.close();
+      _onExit.close();
+    }
   }
 
   Future<SourceOutcome<Map<String, Object?>>> _call(
@@ -282,9 +320,11 @@ final class MangayomiJsIsolateHost {
     if (cancel != null) {
       unawaited(
         cancel.whenCancelled.then((_) {
-          if (!completer.isCompleted) {
+          if (!completer.isCompleted && !_closed) {
             opCancel.cancel(cancel.reason ?? 'cancelled');
-            _interruptToken?.request();
+            if (_runningOpId == id || _pending.length == 1) {
+              _interruptToken?.request();
+            }
             _toWorker.send(<String, Object?>{'op': 'cancel', 'id': id, 'reason': cancel.reason ?? 'cancelled'});
           }
         }),
@@ -305,6 +345,10 @@ final class MangayomiJsIsolateHost {
       case 'token':
         final addr = msg['address']! as int;
         _interruptToken = addr == 0 ? null : JsInterruptToken.fromAddress(addr);
+      case 'opStart':
+        _runningOpId = msg['id']! as int;
+      case 'opEnd':
+        if (_runningOpId == msg['id']) _runningOpId = 0;
       case 'log':
         _onLog?.call(msg['line']! as String);
       case 'secret':
@@ -474,14 +518,17 @@ void _workerMain(List<Object?> init) {
 
   final hostReplies = <int, Completer<Object?>>{};
   final cancels = <int, CancellationSource>{};
+  final queuedOps = <int>{};
   var nextHostCall = 1;
   var currentOpId = 0;
+  var closing = false;
 
   SourceJsRuntime? runtime;
   MangayomiJsHost? host;
   var chain = Future<void>.value();
 
   Future<Object?> callHost(String kind, Map<String, Object?> args, {bool pauseDeadline = false}) async {
+    if (closing) throw const HostCallError('[cancelled] Mangayomi package closed');
     final int callId = nextHostCall++;
     final completer = Completer<Object?>();
     hostReplies[callId] = completer;
@@ -495,26 +542,71 @@ void _workerMain(List<Object?> init) {
   }
 
   Future<void> runOp(int id, Future<Map<String, Object?>> Function(CancellationToken cancel) body) async {
+    queuedOps.remove(id);
     final CancellationSource cancel = cancels[id] ??= CancellationSource();
+    if (closing || cancel.token.isCancelled) {
+      cancels.remove(id);
+      if (!closing) {
+        toHost.send(<String, Object?>{
+          't': 'reply',
+          'id': id,
+          'failure': CancelledFailure(cancel.token.reason ?? 'cancelled'),
+        });
+      }
+      return;
+    }
     currentOpId = id;
+    toHost.send(<String, Object?>{'t': 'opStart', 'id': id});
     try {
       final Map<String, Object?> ok = await body(cancel.token);
-      toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'ok': ok});
+      if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'ok': ok});
     } on JsRuntimeException catch (e) {
-      toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': e.failure});
+      if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': e.failure});
     } on BrowserStepException catch (e) {
-      toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': e.failure});
+      if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': e.failure});
     } on Object catch (e) {
-      toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': SourceErrorFailure('$e')});
+      if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': SourceErrorFailure('$e')});
     } finally {
       cancels.remove(id);
       if (currentOpId == id) currentOpId = 0;
+      if (!closing) toHost.send(<String, Object?>{'t': 'opEnd', 'id': id});
     }
   }
 
   inbox.listen((Object? raw) {
     if (raw is! Map<Object?, Object?>) return;
     final op = raw['op']! as String;
+    if (op == 'close') {
+      if (closing) return;
+      closing = true;
+      for (final CancellationSource c in cancels.values) {
+        c.cancel('Mangayomi package closed');
+      }
+      cancels.clear();
+      queuedOps.clear();
+      for (final Completer<Object?> c in hostReplies.values.toList()) {
+        if (!c.isCompleted) c.completeError(const HostCallError('[cancelled] Mangayomi package closed'));
+      }
+      hostReplies.clear();
+      runtime?.requestInterrupt();
+      unawaited(
+        chain.catchError((Object _) {}).whenComplete(() {
+          runtime?.dispose();
+          runtime = null;
+          host = null;
+          inbox.close();
+        }),
+      );
+      return;
+    }
+    if (op == 'pauseDeadline') {
+      runtime?.pauseDeadline();
+      return;
+    }
+    if (op == 'resumeDeadline') {
+      runtime?.resumeDeadline();
+      return;
+    }
     if (op == 'hostReply') {
       final callId = raw['callId']! as int;
       final Completer<Object?>? c = hostReplies.remove(callId);
@@ -531,11 +623,18 @@ void _workerMain(List<Object?> init) {
     }
     if (op == 'cancel') {
       final id = raw['id']! as int;
-      cancels[id]?.cancel(raw['reason'] as String? ?? 'cancelled');
-      runtime?.requestInterrupt();
+      final String reason = raw['reason'] as String? ?? 'cancelled';
+      if (currentOpId == id || queuedOps.contains(id)) {
+        (cancels[id] ??= CancellationSource()).cancel(reason);
+      }
+      if (currentOpId == id) {
+        runtime?.requestInterrupt();
+      }
       return;
     }
+    if (closing) return;
     final id = raw['id']! as int;
+    queuedOps.add(id);
     chain = chain.then((_) async {
       switch (op) {
         case 'load':
@@ -571,7 +670,7 @@ void _workerMain(List<Object?> init) {
                         'body': body,
                         'reqCopyWith': reqCopyWith,
                         'maxBodyBytes': maxBodyBytes,
-                      }, pauseDeadline: true);
+                      });
                       return Map<String, Object?>.from(res! as Map<Object?, Object?>);
                     },
                 webview: (String url, Map<String, String> headers, List<String> scripts, int timeoutSeconds) async {

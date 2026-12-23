@@ -11,7 +11,7 @@ import 'package:aidoku_plugin_loader/src/models/manga.dart';
 import 'package:aidoku_plugin_loader/src/models/page.dart';
 import 'package:aidoku_plugin_loader/src/models/source_info.dart';
 import 'package:http/http.dart' as http;
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Loads an `.aix` plugin; [AidokuPlugin.fromAix] by default. Injected so
 /// tests and composition roots control plugin construction.

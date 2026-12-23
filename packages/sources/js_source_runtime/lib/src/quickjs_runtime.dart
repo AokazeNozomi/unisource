@@ -1,10 +1,9 @@
 import 'dart:async';
 
 import 'package:js_source_runtime/src/promise_bridge.dart';
-import 'package:js_source_runtime/src/runtime_limits.dart';
 import 'package:meta/meta.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Why a JavaScript source runtime operation failed.
 enum JsFailureReason {
@@ -171,7 +170,7 @@ final class SourceJsRuntime {
     try {
       final JsValue result = _runJs(() => context.eval(code, filename: filename));
       try {
-        return context.toDart(result);
+        return _runJs(() => context.toDart(result));
       } on JsConversionException catch (e) {
         throw JsRuntimeException(
           SourceErrorFailure('$name returned a value that is not data: ${e.message}'),
@@ -203,8 +202,11 @@ final class SourceJsRuntime {
             reason: JsFailureReason.sourceError,
           );
         }
-        final jsArgs = <JsValue>[for (final Object? a in args) context.fromDart(a)];
+        final jsArgs = <JsValue>[];
         try {
+          for (final a in args) {
+            jsArgs.add(context.fromDart(a));
+          }
           return context.call(fn, thisValue: global, args: jsArgs);
         } finally {
           for (final a in jsArgs) {
@@ -242,14 +244,14 @@ final class SourceJsRuntime {
       try {
         final JsValue settled = await bridge.settle(result, cancel: token);
         try {
-          return context.toDart(settled);
+          return _runJs<Object?>(() => context.toDart(settled));
         } on JsConversionException catch (e) {
           throw JsRuntimeException(
             SourceErrorFailure('$name returned a value that is not data: ${e.message}'),
             reason: JsFailureReason.sourceError,
           );
         } finally {
-          settled.dispose();
+          if (!_closed) settled.dispose();
         }
       } finally {
         if (!_closed) result.dispose();

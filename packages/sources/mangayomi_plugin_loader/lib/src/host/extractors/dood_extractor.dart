@@ -23,7 +23,8 @@ Future<List<MVideo>> extractDood(MangayomiExtractorContext ctx, String url, Stri
     final videoUrl = '${md5Res.body}${_randomToken(10)}?token=$token&expiry=${DateTime.now().millisecondsSinceEpoch}';
     final label = quality != null && quality.isNotEmpty ? '$quality - DoodStream' : 'DoodStream';
     return <MVideo>[MVideo(videoUrl, label, videoUrl, headers: headers)];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

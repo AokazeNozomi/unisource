@@ -15,9 +15,6 @@ external JSPromise<JSObject> _wasmCompile(JSAny bytes);
 @JS('WebAssembly.instantiate')
 external JSPromise<JSObject> _wasmInstantiateModule(JSObject module, JSObject imports);
 
-@JS('Reflect.apply')
-external JSAny? _jsReflectApply(JSFunction target, JSAny? thisArg, JSArray<JSAny?> args);
-
 @JS('eval')
 external JSAny _jsEval(JSString code);
 
@@ -44,6 +41,17 @@ extension type _WasmMemory._(JSObject _) implements JSObject {
 /// forwards all `arguments` as a JS array.
 final JSFunction _varArgsFactory = _jsEval(
   '(function(bridge) { return function() { return bridge(Array.prototype.slice.call(arguments)); }; })'.toJS,
+) as JSFunction;
+
+/// Invokes `Reflect.apply(fn, undefined, args)` and catches JS exceptions
+/// inside JS so `WebAssembly.RuntimeError` traps are classified reliably on
+/// both dart2js and dart2wasm without runtime type checks on JS interop types.
+final JSFunction _callTrapSafeFn = _jsEval(
+  '(function(fn, args) { '
+          'try { return { ok: true, value: Reflect.apply(fn, undefined, args) }; } '
+          'catch (e) { return { ok: false, isTrap: typeof WebAssembly !== "undefined" && e instanceof WebAssembly.RuntimeError, message: String(e), error: e }; } '
+          '})'
+      .toJS,
 ) as JSFunction;
 
 // ---------------------------------------------------------------------------
@@ -74,13 +82,14 @@ JSObject _buildImportObject(Map<String, Map<String, Function>> imports) {
   return outer;
 }
 
+const double _maxSafeJsInt = 9007199254740991.0;
+
 Object? _jsToValue(JSAny? v) {
-  if (v == null) return null;
-  if (v.isUndefinedOrNull) return null;
+  if (v == null || v.isUndefinedOrNull) return null;
   final Object? dart = v.dartify();
-  // JS numbers are always doubles. Convert integer-valued doubles to int
-  // because host import functions expect int parameters.
-  if (dart is double) {
+  // JS numbers are always doubles. Convert finite safe integer-valued doubles
+  // to int because host import functions expect int parameters.
+  if (dart is double && dart.isFinite && dart.abs() <= _maxSafeJsInt) {
     final int asInt = dart.toInt();
     if (dart == asInt.toDouble()) return asInt;
   }
@@ -104,27 +113,46 @@ class WebWasmRunner implements WasmRunner {
 
   final JSObject _exports;
   Uint8List _memBytes;
+  bool _disposed = false;
 
   static Future<WebWasmRunner> fromBytes(
     Uint8List wasmBytes, {
     Map<String, Map<String, Function>> imports = const <String, Map<String, Function>>{},
   }) async {
-    final JSArrayBuffer jsBytes = wasmBytes.buffer.toJS;
-    final JSObject module = await _wasmCompile(jsBytes).toDart;
-    final JSObject importObj = _buildImportObject(imports);
-    final JSObject result = await _wasmInstantiateModule(module, importObj).toDart;
+    try {
+      // Slice subviews into a tight Uint8List so WebAssembly.compile only sees
+      // the requested byte range, not the entire backing buffer.
+      final JSUint8Array jsBytes = Uint8List.fromList(wasmBytes).toJS;
+      final JSObject module = await _wasmCompile(jsBytes).toDart;
+      final JSObject importObj = _buildImportObject(imports);
+      final JSObject result = await _wasmInstantiateModule(module, importObj).toDart;
 
-    final instance = result as _WasmInstance;
-    final JSObject exports = instance.exports;
-    final Uint8List memView = _readMemoryView(exports);
+      final instance = result as _WasmInstance;
+      final JSObject exports = instance.exports;
+      final Uint8List memView = _readMemoryView(exports);
 
-    return WebWasmRunner._(exports, memView);
+      return WebWasmRunner._(exports, memView);
+    } on WasmRuntimeException {
+      rethrow;
+    } on WasmTrapException {
+      rethrow;
+    } on Object catch (e, st) {
+      throw WasmRuntimeException(
+        'Failed to instantiate WASM module: $e',
+        cause: e,
+        stackTrace: st,
+      );
+    }
   }
 
   static Uint8List _readMemoryView(JSObject exports) {
     final JSAny? memJs = exports.getProperty('memory'.toJS);
-    if (memJs == null) return Uint8List(0);
+    if (memJs == null || memJs.isUndefinedOrNull) return Uint8List(0);
     return Uint8List.view((memJs as _WasmMemory).buffer.toDart);
+  }
+
+  void _checkNotDisposed() {
+    if (_disposed) throw const WasmRuntimeException('Runner is disposed');
   }
 
   void _refreshMemory() {
@@ -133,36 +161,67 @@ class WebWasmRunner implements WasmRunner {
 
   @override
   dynamic call(String name, List<Object?> args) {
+    _checkNotDisposed();
     final JSAny? fn = _exports.getProperty(name.toJS);
-    if (fn == null) throw WasmRuntimeException('WASM export not found: $name');
+    if (fn == null || fn.isUndefinedOrNull) {
+      throw WasmRuntimeException('WASM export not found: $name');
+    }
     final JSArray<JSAny?> jsArgs = <JSAny?>[
       for (final Object? arg in args) _valueToJs(arg),
     ].toJS;
-    // Use Reflect.apply to spread the args array as individual parameters.
-    final JSAny? result = _jsReflectApply(fn as JSFunction, null, jsArgs);
-    return _jsToValue(result);
+    final outcome = _callTrapSafeFn.callAsFunction(null, fn as JSFunction, jsArgs)! as JSObject;
+    final bool ok = (outcome.getProperty('ok'.toJS)! as JSBoolean).toDart;
+    if (ok) {
+      return _jsToValue(outcome.getProperty('value'.toJS));
+    }
+    final bool isTrap = (outcome.getProperty('isTrap'.toJS)! as JSBoolean).toDart;
+    final String message = (outcome.getProperty('message'.toJS)! as JSString).toDart;
+    final Object? cause = outcome.getProperty('error'.toJS);
+    if (isTrap) {
+      throw WasmTrapException('calling "$name": $message', cause: cause);
+    }
+    throw WasmRuntimeException('calling "$name": $message', cause: cause);
   }
 
   @override
   Uint8List readMemory(int offset, int length) {
+    _checkNotDisposed();
     _refreshMemory();
+    final int size = _memBytes.length;
+    if (offset < 0 || length < 0 || offset > size || length > size - offset) {
+      throw WasmRuntimeException(
+        'readMemory($offset, $length): out of bounds ($size bytes)',
+      );
+    }
+    if (length == 0) return Uint8List(0);
     return Uint8List.fromList(_memBytes.sublist(offset, offset + length));
   }
 
   @override
   void writeMemory(int offset, Uint8List bytes) {
+    _checkNotDisposed();
     _refreshMemory();
+    final int size = _memBytes.length;
+    if (offset < 0 || offset > size || bytes.length > size - offset) {
+      throw WasmRuntimeException(
+        'writeMemory($offset, ${bytes.length}): out of bounds ($size bytes)',
+      );
+    }
+    if (bytes.isEmpty) return;
     _memBytes.setRange(offset, offset + bytes.length, bytes);
   }
 
   @override
   int get memorySize {
+    _checkNotDisposed();
     _refreshMemory();
     return _memBytes.length;
   }
 
   @override
   void dispose() {
-    // Browser GC handles cleanup — no-op.
+    if (_disposed) return;
+    _disposed = true;
+    _memBytes = Uint8List(0);
   }
 }

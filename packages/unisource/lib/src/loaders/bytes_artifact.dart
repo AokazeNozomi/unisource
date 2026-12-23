@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// In-memory [VerifiedArtifact] backed by already-downloaded bytes.
 final class BytesArtifact implements VerifiedArtifact {

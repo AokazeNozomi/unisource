@@ -1,4 +1,3 @@
-// ignore_for_file: avoid_print
 import 'dart:typed_data';
 
 import 'package:aidoku_plugin_loader/src/codec/postcard_reader.dart';
@@ -106,7 +105,7 @@ List<PathOp> deserializePathOps(Uint8List bytes) {
       case 5: // Close
         ops.add(const CloseOp());
       default:
-        print('[aidoku] canvas: unknown PathOp variant $variant');
+        break;
     }
   }
   return ops;

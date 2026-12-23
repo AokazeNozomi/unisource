@@ -1,4 +1,4 @@
-// ignore_for_file: avoid_dynamic_calls, avoid_print
+// ignore_for_file: avoid_dynamic_calls
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:js_interop';
@@ -52,7 +52,10 @@ const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELET
       }
     }
     if (body != null) {
-      xhr.send(body.buffer.toJS);
+      final Uint8List contiguous = (body.offsetInBytes == 0 && body.lengthInBytes == body.buffer.lengthInBytes)
+          ? body
+          : Uint8List.fromList(body);
+      xhr.send(contiguous.buffer.toJS);
     } else {
       xhr.send();
     }
@@ -69,8 +72,7 @@ const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELET
     // Parse response headers into a map (lowercased keys).
     final Map<String, String> respHeaders = _parseAllResponseHeaders(xhr.getAllResponseHeaders().toDart);
     return (statusCode: statusCode, body: responseBody ?? Uint8List(0), headers: respHeaders, retryAfter: retryAfter);
-  } on Object catch (e) {
-    print('[aidoku/net] XHR error: $e');
+  } on Object {
     return (statusCode: -1, body: null, headers: const <String, String>{}, retryAfter: null);
   }
 }
@@ -176,7 +178,6 @@ Future<void> wasmWorkerMain(Map<String, Object?> init) async {
       );
       if (result.statusCode == 429 && attempt < maxRetries) {
         final int delayMs = _retryDelayMs(result.retryAfter, attempt);
-        print('[aidoku/net] 429, retrying in ${delayMs}ms');
         _busyWaitMs(delayMs);
         continue;
       }
@@ -212,6 +213,8 @@ Future<void> wasmWorkerMain(Map<String, Object?> init) async {
     runner = await WebWasmRunner.fromBytes(wasmBytes, imports: imports);
   } on Exception catch (e) {
     mainPort.send(<String, Object?>{'type': 'error', 'id': -1, 'message': 'WASM init failed: $e'});
+    jsoup?.dispose();
+    store.dispose();
     return;
   }
   lazyRunner.delegate = runner;
@@ -239,6 +242,7 @@ Future<void> wasmWorkerMain(Map<String, Object?> init) async {
     }
   }
 
+  runner.dispose();
   jsoup?.dispose();
   store.dispose();
   cmdPort.close();
@@ -403,6 +407,14 @@ Uint8List _readResult(WasmRunner runner, int ptr, SendPort logPort) {
       });
     }
     throw FormatException(message);
+  }
+  if (totalLen < 8) {
+    try {
+      runner.call('free_result', <Object?>[ptr]);
+    } on Exception catch (e) {
+      logPort.send(<String, Object?>{'type': 'log', 'message': '[aidoku] free_result failed: $e'});
+    }
+    throw FormatException('Invalid WASM result buffer length: $totalLen');
   }
   final int payloadLen = totalLen - 8;
   final Uint8List data = runner.readMemory(ptr + 8, payloadLen);

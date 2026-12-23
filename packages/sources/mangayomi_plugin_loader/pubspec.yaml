@@ -29,16 +29,18 @@ dependencies:
   pseudom: ^1.0.1
   quickjs:
     path: ../../engines/quickjs
-  source_runtime:
-    path: ../source_runtime
+  unisource_api:
+    path: ../../unisource_api
+  unisource_runner:
+    path: ../../unisource_runner
   xml: ^7.0.0
   xpath_selector_html_parser: ^3.0.1
 
-  xpath_selector: any
+  xpath_selector: ^3.0.2
 dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
   checks: ^0.3.0
-  source_runtime_testing:
-    path: ../../dev/source_runtime_testing
+  unisource_test:
+    path: ../../dev/unisource_test
   test: ^1.24.0

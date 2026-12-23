@@ -22,7 +22,8 @@ Future<List<MVideo>> extractSendVid(
     return <MVideo>[
       MVideo(masterUrl, prefix.isEmpty ? 'SendVid' : '$prefix - SendVid', masterUrl, headers: reqHeaders),
     ];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

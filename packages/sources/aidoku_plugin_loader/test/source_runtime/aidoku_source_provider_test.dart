@@ -10,9 +10,9 @@ import 'package:aidoku_plugin_loader/source_adapter.dart';
 import 'package:checks/checks.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:source_runtime/source_runtime.dart';
-import 'package:source_runtime_testing/capture.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
+import 'package:unisource_test/capture.dart';
 
 import '../support/replay.dart';
 

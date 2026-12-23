@@ -3,25 +3,17 @@ package unisource.tachi.protocol
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import unisource.tachi.extensions.ArtifactException
-import unisource.tachi.extensions.Digests
-import unisource.tachi.extensions.ExtensionFactories
-import unisource.tachi.extensions.ExtensionPackage
 import unisource.tachi.extensions.HostOwnership
-import unisource.tachi.extensions.SourceOperations
 import unisource.tachi.extensions.UnsupportedApiException
 import unisource.tachi.host.HostInjekt
 import unisource.tachi.host.HostOperationException
 import unisource.tachi.host.OperationContext
-import unisource.tachi.host.PackageEnvironment
 import unisource.tachi.host.PackageScope
 import unisource.tachi.host.WorkerLimits
 import unisource.tachi.shim.HostFailures
 import java.io.BufferedInputStream
-import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -29,7 +21,6 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The single Tachi worker (KTD1, KTD4): the desktop JVM process, the iOS
@@ -79,9 +70,6 @@ class Worker(
      * (explicit limits, or a rule that predates it) the close is bounded only by the operation deadline.
      */
     val browserCloseWaitMs: Long get() = options.sizing.rule?.browserCloseWaitMs ?: limits.operationDeadlineMs
-
-    @Volatile
-    private var shuttingDown = false
 
     private val threadIds = AtomicInteger()
     private val pool = ThreadPoolExecutor(
@@ -173,9 +161,26 @@ class Worker(
             hostFailures += failure
         }
 
+        /**
+         * Attaches the platform deadline [newGuard] to this task under [interactionLock],
+         * replaying any interaction pause or cancellation that arrived before [execute] reached
+         * this point.
+         */
+        fun attachGuard(newGuard: OperationGuard): Unit = synchronized(interactionLock) {
+            guard = newGuard
+            if (pauses > 0) newGuard.pause(interactionBoundMs())
+            if (isCancelled) newGuard.expireNow()
+        }
+
+        fun detachGuard(): Unit = synchronized(interactionLock) {
+            guard = null
+        }
+
         fun cancel() {
-            isCancelled = true
-            guard?.expireNow()
+            synchronized(interactionLock) {
+                isCancelled = true
+                guard?.expireNow()
+            }
             stopWork()
         }
 
@@ -233,7 +238,6 @@ class Worker(
                     frame.op == null -> replyError(frame, WorkerError(ErrorCode.PROTOCOL_VIOLATION, "request has no op"))
                     op == WorkerOp.HANDSHAKE -> handshake(frame)
                     op == WorkerOp.SHUTDOWN -> {
-                        shuttingDown = true
                         closeAll()
                         reply(frame, ok = Wire.EMPTY_BYTES)
                         output.flush()
@@ -347,12 +351,16 @@ class Worker(
         var error: WorkerError? = null
         var failure: Throwable? = null
         val guard = options.platform.enterOperation(Thread.currentThread(), task::stopWork)
-        task.guard = guard
+        task.attachGuard(guard)
         try {
             if (task.isCancelled) throw WorkerError(ErrorCode.CANCELLED, "cancelled")
             env?.currentOperation = task
             val job = Job()
             task.job = job
+            if (task.isCancelled) {
+                job.cancel()
+                throw WorkerError(ErrorCode.CANCELLED, "cancelled")
+            }
             ok = runBlocking(job) {
                 if (env != null) PackageScope.bind(env) { runOp(task) } else runOp(task)
             }
@@ -362,7 +370,7 @@ class Worker(
             // End the platform deadline before anything else runs on this thread: after close() no deadline
             // check can fire here, so mapping the error and writing the reply cannot be interrupted.
             guard.close()
-            task.guard = null
+            task.detachGuard()
             env?.currentOperation = null
             Thread.interrupted()
         }
@@ -485,7 +493,12 @@ class Worker(
                 }
             }
             val (id, future) = reverse.register(of)
-            writeFrame(Frame(v = Wire.VERSION, t = FrameType.RREQ, id = id, gen = generation, op = op.wire, of = of, payload = request.toPayload()))
+            val frame = Frame(v = Wire.VERSION, t = FrameType.RREQ, id = id, gen = generation, op = op.wire, of = of, payload = request.toPayload())
+            try {
+                writeFrame(frame)
+            } catch (t: Throwable) {
+                reverse.fail(id, t)
+            }
             return future
         }
     }
@@ -518,20 +531,47 @@ class Worker(
     private fun replyError(request: Frame, error: WorkerError) {
         synchronized(writeLock) {
             val frame = Frame(v = Wire.VERSION, t = FrameType.RES, id = request.id, gen = generation, err = error.toProto())
-            Wire.writeLengthPrefixed(output, frame.encode())
+            val encoded = frame.encode()
+            if (encoded.size > maxFrameBytes) {
+                val budget = maxOf(64, maxFrameBytes - 256)
+                val truncated = WorkerError(
+                    error.code,
+                    (error.message ?: error.code).take(budget) + " [truncated]",
+                    error.operation,
+                )
+                val fallback = Frame(v = Wire.VERSION, t = FrameType.RES, id = request.id, gen = generation, err = truncated.toProto()).encode()
+                if (fallback.size <= maxFrameBytes) {
+                    Wire.writeLengthPrefixed(output, fallback)
+                } else {
+                    val minimal = Frame(
+                        v = Wire.VERSION,
+                        t = FrameType.RES,
+                        id = request.id,
+                        gen = generation,
+                        err = WorkerError(error.code, "error reply exceeded $maxFrameBytes-byte frame limit").toProto(),
+                    ).encode()
+                    Wire.writeLengthPrefixed(output, minimal)
+                }
+            } else {
+                Wire.writeLengthPrefixed(output, encoded)
+            }
         }
     }
 
     private fun writeFrame(frame: Frame) {
         synchronized(writeLock) {
-            Wire.writeLengthPrefixed(output, frame.encode())
+            val encoded = frame.encode()
+            if (encoded.size > maxFrameBytes) {
+                throw WorkerError(ErrorCode.SOURCE_ERROR, "frame ${frame.op ?: frame.t} of ${encoded.size} bytes exceeds the $maxFrameBytes-byte frame limit")
+            }
+            Wire.writeLengthPrefixed(output, encoded)
         }
     }
 
     private fun closeAll() {
-        packages.closeAll()
         for (task in tasks.values) task.cancel()
         pool.shutdownNow()
+        packages.closeAll()
     }
 
     companion object {

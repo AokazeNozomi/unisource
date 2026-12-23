@@ -13,10 +13,7 @@ resolution: workspace
 
 dependencies:
   code_assets: ^1.0.0
-  ffi: ^2.2.0
   hooks: ^1.0.0
-  http: ^1.2.0
-  meta: ^1.12.0
 
 dev_dependencies:
   app_lints:

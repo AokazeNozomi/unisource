@@ -1,0 +1,34 @@
+name: unisource_test
+description: >-
+  Pure-Dart test support for unisource runtimes: fake BrowserPort, reusable
+  BrowserPort contract suite, capture replay helpers, and wire-vector helpers.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+resolution: workspace
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+dependencies:
+  checks: ^0.3.0
+  crypto: ^3.0.8
+  http: ^1.2.0
+  meta: ^1.12.0
+  path: ^1.9.0
+  test: ^1.24.0
+  unisource_api:
+    path: ../../unisource_api
+  unisource_runner:
+    path: ../../unisource_runner
+
+dev_dependencies:
+  app_lints:
+    path: ../app_lints

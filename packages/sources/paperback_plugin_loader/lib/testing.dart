@@ -2,7 +2,7 @@
 library;
 
 import 'package:paperback_plugin_loader/src/provider.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// A [PaperbackTrustCheck] from a yes/no decision (pinned digests in tests
 /// and capture tools). A refusal cannot say whether the bundle was new or

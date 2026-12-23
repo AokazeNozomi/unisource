@@ -9,92 +9,92 @@ import 'package:scraper/scraper.dart';
 /// Uses html5ever (Servo) for parsing and CSS selector evaluation via a
 /// compiled Rust `scraper_bridge` dynamic library loaded as a CodeAsset.
 class ScraperParser implements NativeHtmlParser {
+  final Set<int> _ownedHandles = <int>{};
+
+  int _track(int handle) {
+    if (handle >= 0) _ownedHandles.add(handle);
+    return handle;
+  }
+
+  List<int> _trackAll(List<int> handles) {
+    for (final handle in handles) {
+      if (handle >= 0) _ownedHandles.add(handle);
+    }
+    return handles;
+  }
+
   // -- String helpers --
 
-  static Pointer<Char> _toNative(String s) => s.toNativeUtf8(allocator: calloc).cast<Char>();
+  static Pointer<Char> _toNative(String s, Arena arena) => s.toNativeUtf8(allocator: arena).cast<Char>();
 
   static String? _readAndFree(Pointer<Char> ptr) {
     if (ptr == nullptr) return null;
-    final String s = ptr.cast<Utf8>().toDartString();
-    scraper_free_string(ptr);
-    return s;
+    try {
+      return ptr.cast<Utf8>().toDartString();
+    } finally {
+      scraper_free_string(ptr);
+    }
   }
 
-  static List<int> _readHandleArray(
-    Pointer<Pointer<Int64>> outHandles,
-    Pointer<Int> outLen,
+  List<int> _readHandleArray(
+    void Function(Pointer<Pointer<Int64>> outHandles, Pointer<Int> outLen) fetch,
   ) {
-    final int len = outLen.value;
-    final Pointer<Int64> arr = outHandles.value;
-    if (arr == nullptr || len <= 0) {
-      calloc.free(outHandles);
-      calloc.free(outLen);
-      return const <int>[];
-    }
-    final result = <int>[for (var i = 0; i < len; i++) arr[i]];
-    scraper_free_handle_array(arr, len);
-    calloc.free(outHandles);
-    calloc.free(outLen);
-    return result;
+    return using((Arena arena) {
+      final Pointer<Pointer<Int64>> outHandles = arena<Pointer<Int64>>();
+      final Pointer<Int> outLen = arena<Int>();
+      fetch(outHandles, outLen);
+      final int len = outLen.value;
+      final Pointer<Int64> arr = outHandles.value;
+      if (arr == nullptr || len <= 0) {
+        return const <int>[];
+      }
+      try {
+        return _trackAll(<int>[for (var i = 0; i < len; i++) arr[i]]);
+      } finally {
+        scraper_free_handle_array(arr, len);
+      }
+    });
   }
 
   // -- Parsing --
 
   @override
-  int parse(String html, {String baseUri = ''}) {
-    final Pointer<Char> nHtml = _toNative(html);
-    final Pointer<Char> nBase = _toNative(baseUri);
-    final int handle = scraper_parse(nHtml, nBase);
-    calloc.free(nHtml);
-    calloc.free(nBase);
-    return handle;
-  }
+  int parse(String html, {String baseUri = ''}) => _track(
+    using(
+      (Arena arena) => scraper_parse(_toNative(html, arena), _toNative(baseUri, arena)),
+    ),
+  );
 
   @override
-  int parseFragment(String html, {String baseUri = ''}) {
-    final Pointer<Char> nHtml = _toNative(html);
-    final Pointer<Char> nBase = _toNative(baseUri);
-    final int handle = scraper_parse_fragment(nHtml, nBase);
-    calloc.free(nHtml);
-    calloc.free(nBase);
-    return handle;
-  }
+  int parseFragment(String html, {String baseUri = ''}) => _track(
+    using(
+      (Arena arena) => scraper_parse_fragment(_toNative(html, arena), _toNative(baseUri, arena)),
+    ),
+  );
 
   // -- CSS Selectors --
 
   @override
-  int select(int handle, String selector) {
-    final Pointer<Char> nSel = _toNative(selector);
-    final int result = scraper_select(handle, nSel);
-    calloc.free(nSel);
-    return result;
-  }
+  int select(int handle, String selector) => _track(
+    using((Arena arena) => scraper_select(handle, _toNative(selector, arena))),
+  );
 
   @override
-  int selectFirst(int handle, String selector) {
-    final Pointer<Char> nSel = _toNative(selector);
-    final int result = scraper_select_first(handle, nSel);
-    calloc.free(nSel);
-    return result;
-  }
+  int selectFirst(int handle, String selector) => _track(
+    using((Arena arena) => scraper_select_first(handle, _toNative(selector, arena))),
+  );
 
   // -- Attributes --
 
   @override
-  String? attr(int handle, String key) {
-    final Pointer<Char> nKey = _toNative(key);
-    final Pointer<Char> result = scraper_attr(handle, nKey);
-    calloc.free(nKey);
-    return _readAndFree(result);
-  }
+  String? attr(int handle, String key) => using(
+    (Arena arena) => _readAndFree(scraper_attr(handle, _toNative(key, arena))),
+  );
 
   @override
-  bool hasAttr(int handle, String key) {
-    final Pointer<Char> nKey = _toNative(key);
-    final int result = scraper_has_attr(handle, nKey);
-    calloc.free(nKey);
-    return result != 0;
-  }
+  bool hasAttr(int handle, String key) => using(
+    (Arena arena) => scraper_has_attr(handle, _toNative(key, arena)) != 0,
+  );
 
   // -- Text & HTML --
 
@@ -120,12 +120,9 @@ class ScraperParser implements NativeHtmlParser {
   String? className(int handle) => _readAndFree(scraper_class_name(handle));
 
   @override
-  bool hasClass(int handle, String name) {
-    final Pointer<Char> nName = _toNative(name);
-    final int result = scraper_has_class(handle, nName);
-    calloc.free(nName);
-    return result != 0;
-  }
+  bool hasClass(int handle, String name) => using(
+    (Arena arena) => scraper_has_class(handle, _toNative(name, arena)) != 0,
+  );
 
   @override
   String? data(int handle) => _readAndFree(scraper_data(handle));
@@ -136,93 +133,75 @@ class ScraperParser implements NativeHtmlParser {
   int size(int handle) => scraper_list_size(handle);
 
   @override
-  int get(int handle, int index) => scraper_list_get(handle, index);
+  int get(int handle, int index) => _track(scraper_list_get(handle, index));
 
   @override
-  int first(int handle) => scraper_list_first(handle);
+  int first(int handle) => _track(scraper_list_first(handle));
 
   @override
-  int last(int handle) => scraper_list_last(handle);
+  int last(int handle) => _track(scraper_list_last(handle));
 
   // -- Navigation --
 
   @override
-  int parent(int handle) => scraper_parent(handle);
+  int parent(int handle) => _track(scraper_parent(handle));
 
   @override
-  int children(int handle) => scraper_children(handle);
+  int children(int handle) => _track(scraper_children(handle));
 
   @override
-  int nextSibling(int handle) => scraper_next_sibling(handle);
+  int nextSibling(int handle) => _track(scraper_next_sibling(handle));
 
   @override
-  int prevSibling(int handle) => scraper_prev_sibling(handle);
+  int prevSibling(int handle) => _track(scraper_prev_sibling(handle));
 
   @override
-  int siblings(int handle) => scraper_siblings(handle);
+  int siblings(int handle) => _track(scraper_siblings(handle));
 
   // -- Mutation --
 
   @override
-  void setText(int handle, String text) {
-    final Pointer<Char> nText = _toNative(text);
-    scraper_set_text(handle, nText);
-    calloc.free(nText);
-  }
+  void setText(int handle, String text) => using(
+    (Arena arena) => scraper_set_text(handle, _toNative(text, arena)),
+  );
 
   @override
-  void setHtml(int handle, String html) {
-    final Pointer<Char> nHtml = _toNative(html);
-    scraper_set_html(handle, nHtml);
-    calloc.free(nHtml);
-  }
+  void setHtml(int handle, String html) => using(
+    (Arena arena) => scraper_set_html(handle, _toNative(html, arena)),
+  );
 
   @override
   void remove(int handle) => scraper_remove_element(handle);
 
   @override
-  void prepend(int handle, String html) {
-    final Pointer<Char> nHtml = _toNative(html);
-    scraper_prepend(handle, nHtml);
-    calloc.free(nHtml);
-  }
+  void prepend(int handle, String html) => using(
+    (Arena arena) => scraper_prepend(handle, _toNative(html, arena)),
+  );
 
   @override
-  void append(int handle, String html) {
-    final Pointer<Char> nHtml = _toNative(html);
-    scraper_append(handle, nHtml);
-    calloc.free(nHtml);
-  }
+  void append(int handle, String html) => using(
+    (Arena arena) => scraper_append(handle, _toNative(html, arena)),
+  );
 
   @override
-  void setAttr(int handle, String key, String value) {
-    final Pointer<Char> nKey = _toNative(key);
-    final Pointer<Char> nVal = _toNative(value);
-    scraper_set_attr(handle, nKey, nVal);
-    calloc.free(nKey);
-    calloc.free(nVal);
-  }
+  void setAttr(int handle, String key, String value) => using(
+    (Arena arena) => scraper_set_attr(handle, _toNative(key, arena), _toNative(value, arena)),
+  );
 
   @override
-  void removeAttr(int handle, String key) {
-    final Pointer<Char> nKey = _toNative(key);
-    scraper_remove_attr(handle, nKey);
-    calloc.free(nKey);
-  }
+  void removeAttr(int handle, String key) => using(
+    (Arena arena) => scraper_remove_attr(handle, _toNative(key, arena)),
+  );
 
   @override
-  void addClass(int handle, String name) {
-    final Pointer<Char> nName = _toNative(name);
-    scraper_add_class(handle, nName);
-    calloc.free(nName);
-  }
+  void addClass(int handle, String name) => using(
+    (Arena arena) => scraper_add_class(handle, _toNative(name, arena)),
+  );
 
   @override
-  void removeClass(int handle, String name) {
-    final Pointer<Char> nName = _toNative(name);
-    scraper_remove_class(handle, nName);
-    calloc.free(nName);
-  }
+  void removeClass(int handle, String name) => using(
+    (Arena arena) => scraper_remove_class(handle, _toNative(name, arena)),
+  );
 
   // -- Base URI --
 
@@ -230,50 +209,41 @@ class ScraperParser implements NativeHtmlParser {
   String? nodeBaseUri(int handle) => _readAndFree(scraper_node_base_uri(handle));
 
   @override
-  String? nodeAbsUrl(int handle, String key) {
-    final Pointer<Char> nKey = _toNative(key);
-    final Pointer<Char> result = scraper_node_abs_url(handle, nKey);
-    calloc.free(nKey);
-    return _readAndFree(result);
-  }
+  String? nodeAbsUrl(int handle, String key) => using(
+    (Arena arena) => _readAndFree(scraper_node_abs_url(handle, _toNative(key, arena))),
+  );
 
   @override
-  void setNodeBaseUri(int handle, String value) {
-    final Pointer<Char> nVal = _toNative(value);
-    scraper_set_node_base_uri(handle, nVal);
-    calloc.free(nVal);
-  }
+  void setNodeBaseUri(int handle, String value) => using(
+    (Arena arena) => scraper_set_node_base_uri(handle, _toNative(value, arena)),
+  );
 
   // -- Element/TextNode creation --
 
   @override
-  int createElement(String tag) {
-    final Pointer<Char> nTag = _toNative(tag);
-    final int handle = scraper_create_element(nTag);
-    calloc.free(nTag);
-    return handle;
-  }
+  int createElement(String tag) => _track(
+    using((Arena arena) => scraper_create_element(_toNative(tag, arena))),
+  );
 
   @override
-  int createTextNode(String text) {
-    final Pointer<Char> nText = _toNative(text);
-    final int handle = scraper_create_text_node(nText);
-    calloc.free(nText);
-    return handle;
-  }
+  int createTextNode(String text) => _track(
+    using((Arena arena) => scraper_create_text_node(_toNative(text, arena))),
+  );
 
   @override
   int createElements(List<int> elementHandles) {
     if (elementHandles.isEmpty) {
-      return scraper_create_elements(nullptr, 0);
+      return _track(scraper_create_elements(nullptr, 0));
     }
-    final Pointer<Int64> arr = calloc<Int64>(elementHandles.length);
-    for (var i = 0; i < elementHandles.length; i++) {
-      arr[i] = elementHandles[i];
-    }
-    final int handle = scraper_create_elements(arr, elementHandles.length);
-    calloc.free(arr);
-    return handle;
+    return _track(
+      using((Arena arena) {
+        final Pointer<Int64> arr = arena<Int64>(elementHandles.length);
+        for (var i = 0; i < elementHandles.length; i++) {
+          arr[i] = elementHandles[i];
+        }
+        return scraper_create_elements(arr, elementHandles.length);
+      }),
+    );
   }
 
   // -- Node-level methods --
@@ -285,21 +255,18 @@ class ScraperParser implements NativeHtmlParser {
   int childNodeSize(int handle) => scraper_child_node_size(handle);
 
   @override
-  int childNode(int handle, int index) => scraper_child_node(handle, index);
+  int childNode(int handle, int index) => _track(scraper_child_node(handle, index));
 
   @override
-  List<int> childNodeHandles(int handle) {
-    final Pointer<Pointer<Int64>> outHandles = calloc<Pointer<Int64>>();
-    final Pointer<Int> outLen = calloc<Int>();
-    scraper_child_node_handles(handle, outHandles, outLen);
-    return _readHandleArray(outHandles, outLen);
-  }
+  List<int> childNodeHandles(int handle) => _readHandleArray(
+    (Pointer<Pointer<Int64>> outHandles, Pointer<Int> outLen) => scraper_child_node_handles(handle, outHandles, outLen),
+  );
 
   @override
   bool isTextNode(int handle) => scraper_is_text_node(handle) != 0;
 
   @override
-  int parentNode(int handle) => scraper_parent_node(handle);
+  int parentNode(int handle) => _track(scraper_parent_node(handle));
 
   @override
   String? nodeOuterHtml(int handle) => _readAndFree(scraper_node_outer_html(handle));
@@ -310,12 +277,9 @@ class ScraperParser implements NativeHtmlParser {
   // -- Element-level --
 
   @override
-  List<int> textNodeHandles(int handle) {
-    final Pointer<Pointer<Int64>> outHandles = calloc<Pointer<Int64>>();
-    final Pointer<Int> outLen = calloc<Int>();
-    scraper_text_node_handles(handle, outHandles, outLen);
-    return _readHandleArray(outHandles, outLen);
-  }
+  List<int> textNodeHandles(int handle) => _readHandleArray(
+    (Pointer<Pointer<Int64>> outHandles, Pointer<Int> outLen) => scraper_text_node_handles(handle, outHandles, outLen),
+  );
 
   // -- TextNode-level --
 
@@ -323,11 +287,9 @@ class ScraperParser implements NativeHtmlParser {
   String? textNodeText(int handle) => _readAndFree(scraper_text_node_text(handle));
 
   @override
-  void setTextNodeText(int handle, String text) {
-    final Pointer<Char> nText = _toNative(text);
-    scraper_set_text_node_text(handle, nText);
-    calloc.free(nText);
-  }
+  void setTextNodeText(int handle, String text) => using(
+    (Arena arena) => scraper_set_text_node_text(handle, _toNative(text, arena)),
+  );
 
   @override
   String? textNodeWholeText(int handle) => _readAndFree(scraper_text_node_whole_text(handle));
@@ -338,11 +300,19 @@ class ScraperParser implements NativeHtmlParser {
   // -- Lifecycle --
 
   @override
-  void free(int handle) => scraper_free(handle);
+  void free(int handle) {
+    _ownedHandles.remove(handle);
+    scraper_free(handle);
+  }
 
   @override
-  void releaseAll() => scraper_release_all();
+  void releaseAll() {
+    for (final int handle in _ownedHandles) {
+      scraper_free(handle);
+    }
+    _ownedHandles.clear();
+  }
 
   @override
-  void dispose() => scraper_dispose();
+  void dispose() => releaseAll();
 }

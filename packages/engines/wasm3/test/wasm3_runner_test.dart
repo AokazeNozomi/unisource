@@ -244,5 +244,88 @@ void main() {
         Wasm3Runner.fromBytes(Uint8List.fromList([0, 1, 2, 3])),
       ).throws<WasmRuntimeException>();
     });
+
+    test('rejects wrong argument count and non-numeric arguments', () async {
+      final Wasm3Runner runner = await Wasm3Runner.fromBytes(_addModule);
+      try {
+        check(() => runner.call('add', [1])).throws<WasmRuntimeException>();
+        check(() => runner.call('add', [1, 2, 3])).throws<WasmRuntimeException>();
+        check(() => runner.call('add', ['1', 2])).throws<WasmRuntimeException>();
+        check(() => runner.call('add', [null, 2])).throws<WasmRuntimeException>();
+        check(() => runner.call('add', [double.nan, 2])).throws<WasmRuntimeException>();
+      } finally {
+        runner.dispose();
+      }
+    });
+
+    test('host callback exception propagates as WasmTrapException', () async {
+      final Wasm3Runner runner = await Wasm3Runner.fromBytes(
+        _importModule,
+        imports: {
+          'env': {
+            'get_value': () {
+              throw StateError('host boom');
+            },
+          },
+        },
+      );
+      try {
+        check(() => runner.call('call_import', []))
+            .throws<WasmTrapException>()
+            .has((WasmTrapException e) => e.message, 'message')
+            .contains('host boom');
+      } finally {
+        runner.dispose();
+      }
+    });
+
+    test('overflow-safe memory bounds checks reject huge offsets and negative lengths', () async {
+      final Wasm3Runner runner = await Wasm3Runner.fromBytes(_memoryModule);
+      try {
+        const maxInt = 0x7fffffffffffffff;
+        check(() => runner.readMemory(-1, 1)).throws<WasmRuntimeException>();
+        check(() => runner.readMemory(0, -1)).throws<WasmRuntimeException>();
+        check(() => runner.readMemory(maxInt, 1)).throws<WasmRuntimeException>();
+        check(() => runner.readMemory(1, maxInt)).throws<WasmRuntimeException>();
+        check(() => runner.writeMemory(-1, Uint8List(1))).throws<WasmRuntimeException>();
+        check(() => runner.writeMemory(maxInt, Uint8List(1))).throws<WasmRuntimeException>();
+      } finally {
+        runner.dispose();
+      }
+    });
+
+    test('import section with non-function (global) import is filtered cleanly', () async {
+      // Minimal module with 1 global import (env.g: i32 immutable) + 1 func import
+      // (env.get_value: () -> i32) and export call_import() -> i32.
+      final moduleWithGlobalImport = Uint8List.fromList([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // Type section: () -> (i32)
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        // Import section: 2 imports
+        //   1) env.g : global i32 const (kind 0x03, valtype 0x7f, mut 0x00)
+        //   2) env.get_value : func type 0 (kind 0x00, idx 0x00)
+        0x02, 0x1a, 0x02,
+        0x03, 0x65, 0x6e, 0x76, 0x01, 0x67, 0x03, 0x7f, 0x00,
+        0x03, 0x65, 0x6e, 0x76, 0x09, 0x67, 0x65, 0x74, 0x5f, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x00, 0x00,
+        // Function section: 1 local func -> type 0
+        0x03, 0x02, 0x01, 0x00,
+        // Export section: "call_import" -> func 1
+        0x07, 0x0f, 0x01, 0x0b, 0x63, 0x61, 0x6c, 0x6c, 0x5f, 0x69, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x00, 0x01,
+        // Code section: call 0, end
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00, 0x0b,
+      ]);
+
+      final Wasm3Runner runner = await Wasm3Runner.fromBytes(
+        moduleWithGlobalImport,
+        imports: {
+          'env': {'get_value': () => 77},
+        },
+      );
+      try {
+        check(runner.call('call_import', [])).isA<int>().equals(77);
+      } finally {
+        runner.dispose();
+      }
+    });
   });
 }

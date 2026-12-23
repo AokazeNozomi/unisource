@@ -14,12 +14,18 @@ class PostcardReader {
 
   bool readBool() => readU8() != 0;
 
-  /// Decode a variable-length unsigned integer (LEB128).
+  /// Decode a variable-length unsigned integer (LEB128, up to 64 bits).
   int readVarInt() {
     var result = 0;
     var shift = 0;
     while (true) {
+      if (shift >= 64) {
+        throw const FormatException('Postcard varint exceeds 64 bits');
+      }
       final int byte = readU8();
+      if (shift == 63 && (byte & 0xFE) != 0) {
+        throw const FormatException('Postcard varint overflows 64 bits');
+      }
       result |= (byte & 0x7F) << shift;
       if ((byte & 0x80) == 0) break;
       shift += 7;
@@ -30,7 +36,7 @@ class PostcardReader {
   /// Decode a zigzag-encoded signed variable-length integer.
   int readSignedVarInt() {
     final int n = readVarInt();
-    return n.isOdd ? -(n ~/ 2 + 1) : n ~/ 2;
+    return (n >>> 1) ^ -(n & 1);
   }
 
   double readF32() {
@@ -50,6 +56,10 @@ class PostcardReader {
 
   String readString() {
     final int len = readVarInt();
+    final int remaining = _bytes.length - _pos;
+    if (len < 0 || len > remaining) {
+      throw FormatException('Postcard string length $len exceeds remaining $remaining bytes');
+    }
     final String str = utf8.decode(_bytes.sublist(_pos, _pos + len));
     _pos += len;
     return _tryFixDoubleEncoded(str);
@@ -79,6 +89,10 @@ class PostcardReader {
 
   Uint8List readBytes() {
     final int len = readVarInt();
+    final int remaining = _bytes.length - _pos;
+    if (len < 0 || len > remaining) {
+      throw FormatException('Postcard bytes length $len exceeds remaining $remaining bytes');
+    }
     final Uint8List bytes = _bytes.sublist(_pos, _pos + len);
     _pos += len;
     return bytes;
@@ -91,6 +105,10 @@ class PostcardReader {
 
   List<T> readList<T>(T Function() readFn) {
     final int count = readVarInt();
+    final int remaining = _bytes.length - _pos;
+    if (count < 0 || count > remaining) {
+      throw FormatException('Postcard list length $count exceeds remaining $remaining bytes');
+    }
     return List<T>.generate(count, (_) => readFn());
   }
 }

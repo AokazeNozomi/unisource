@@ -10,9 +10,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
 import 'package:mangayomi_plugin_loader/testing.dart';
-import 'package:source_runtime/source_runtime.dart';
-import 'package:source_runtime_testing/source_runtime_testing.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
+import 'package:unisource_test/unisource_test.dart';
 
 void main() {
   group('Mangayomi Dart (d4rt) runtime end-to-end', () {

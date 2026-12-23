@@ -2,11 +2,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
-/// Fetches the bytes at a URL. Injected so tests serve committed fixtures and
-/// never contact a server.
-typedef TachiFetch = Future<Uint8List> Function(Uri url);
+export 'package:unisource_api/unisource_api.dart' show TachiArtifactKind, TachiFetch;
 
 /// A repository's metadata or index could not be read or parsed.
 final class TachiCatalogException implements Exception {
@@ -17,10 +15,6 @@ final class TachiCatalogException implements Exception {
   @override
   String toString() => 'TachiCatalogException: $message';
 }
-
-/// The two artifact kinds a Tachi repository may publish for a package
-/// (KTD5). Both are first-class; neither is a fallback.
-enum TachiArtifactKind { jar, apk }
 
 /// Files a repository publishes beside its `repo.json`. A user may paste any
 /// of them; all name the same repository.
@@ -79,8 +73,8 @@ final class TachiRepository {
     return TachiRepository(
       baseUrl: tachiRepositoryBase(baseUrl),
       name: _requireString(meta, 'name', 'repo.json'),
-      shortName: meta['shortName'] as String?,
-      website: meta['website'] as String?,
+      shortName: _optionalString(meta, 'shortName', 'repo.json'),
+      website: _optionalString(meta, 'website', 'repo.json'),
       signingKeyFingerprint: fingerprint,
     );
   }
@@ -195,11 +189,17 @@ TachiPackageListing _parseListing(TachiRepository repository, Object? json, Stri
     null => const <String, Object?>{},
     _ => throw TachiCatalogException('$where.resources is not an object'),
   };
+  final Uri baseDirectory = _asDirectory(repository.baseUrl);
   Uri? url(String key) {
     final Object? value = resources[key];
     if (value == null) return null;
     if (value is! String) throw TachiCatalogException('$where.resources.$key is not a string');
-    final Uri parsed = repository.baseUrl.resolve(value);
+    final Uri parsed;
+    try {
+      parsed = baseDirectory.resolve(value);
+    } on FormatException catch (e) {
+      throw TachiCatalogException('$where.resources.$key is not a valid URL: ${e.message}');
+    }
     if (parsed.scheme != 'https' && parsed.scheme != 'http') {
       throw TachiCatalogException('$where.resources.$key is not an http(s) URL');
     }
@@ -221,7 +221,7 @@ TachiPackageListing _parseListing(TachiRepository repository, Object? json, Stri
     versionName: _requireString(json, 'versionName', where),
     versionCode: code,
     extensionLib: _requireString(json, 'extensionLib', where),
-    contentWarning: json['contentWarning'] as String?,
+    contentWarning: _optionalString(json, 'contentWarning', where),
     jarUrl: jarUrl,
     apkUrl: apkUrl,
     iconUrl: url('iconUrl'),
@@ -243,7 +243,7 @@ TachiIndexSource _parseSource(Object? json, String where) {
     id: id,
     name: _requireString(json, 'name', where),
     language: _requireString(json, 'language', where),
-    homeUrl: json['homeUrl'] as String?,
+    homeUrl: _optionalString(json, 'homeUrl', where),
   );
 }
 
@@ -278,7 +278,15 @@ final class TachiCatalog {
 
 Uri _child(Uri base, String name) => base.replace(pathSegments: <String>[...base.pathSegments, name]);
 
+Uri _asDirectory(Uri base) => base.replace(pathSegments: <String>[...base.pathSegments, '']);
+
 String _requireString(Map<String, Object?> json, String key, String where) => switch (json[key]) {
   final String value when value.isNotEmpty => value,
   _ => throw TachiCatalogException('$where.$key is missing or not a string'),
+};
+
+String? _optionalString(Map<String, Object?> json, String key, String where) => switch (json[key]) {
+  null => null,
+  final String value => value,
+  _ => throw TachiCatalogException('$where.$key is not a string'),
 };

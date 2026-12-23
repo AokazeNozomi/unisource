@@ -1,5 +1,7 @@
 name: unisource
-description: Unified multi-ecosystem, multi-content extension API surface and loaders (Aidoku, Paperback, Mangayomi, Tachiyomi/Mihon/Aniyomi).
+description: >-
+  Pure-Dart unified multi-ecosystem, multi-content extension API surface,
+  loaders, runner supervision, and desktop WebView client.
 version: 0.1.0
 publish_to: none
 repository: https://github.com/AokazeNozomi/unisource
@@ -10,6 +12,14 @@ environment:
 
 resolution: workspace
 
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
 dependencies:
   aidoku_plugin_loader:
     path: ../sources/aidoku_plugin_loader
@@ -17,13 +27,16 @@ dependencies:
   http: ^1.4.0
   mangayomi_plugin_loader:
     path: ../sources/mangayomi_plugin_loader
-  meta: ^1.16.0
   paperback_plugin_loader:
     path: ../sources/paperback_plugin_loader
-  source_runtime:
-    path: ../sources/source_runtime
   tachi_plugin_loader:
     path: ../sources/tachi_plugin_loader
+  unisource_api:
+    path: ../unisource_api
+  unisource_runner:
+    path: ../unisource_runner
+  unisource_webview:
+    path: ../unisource_webview
 
 dev_dependencies:
   app_lints:

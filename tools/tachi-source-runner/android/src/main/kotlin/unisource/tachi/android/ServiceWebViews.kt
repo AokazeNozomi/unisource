@@ -56,22 +56,32 @@ class ServiceWebViews(private val context: Context) : WorkerBrowser {
      * initialize WebView (on the main looper) through this.
      */
     fun webViewCookies(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
-        val header = java.util.concurrent.atomic.AtomicReference<String?>()
-        val done = CountDownLatch(1)
-        main.post {
-            header.set(runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull())
-            done.countDown()
+        val cookieHeader = if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull()
+        } else {
+            val header = java.util.concurrent.atomic.AtomicReference<String?>()
+            val done = CountDownLatch(1)
+            main.post {
+                header.set(runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull())
+                done.countDown()
+            }
+            if (!done.await(COOKIE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return emptyList()
+            header.get()
         }
-        if (!done.await(COOKIE_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return emptyList()
-        return header.get()?.split(';')?.mapNotNull { pair ->
+        return cookieHeader?.split(';')?.mapNotNull { pair ->
             val eq = pair.indexOf('=')
             if (eq <= 0) return@mapNotNull null
-            okhttp3.Cookie.Builder()
-                .name(pair.substring(0, eq).trim())
-                .value(pair.substring(eq + 1).trim())
-                .hostOnlyDomain(url.host)
-                .path("/")
-                .build()
+            val name = pair.substring(0, eq).trim()
+            if (name.isEmpty()) return@mapNotNull null
+            val value = pair.substring(eq + 1).trim()
+            runCatching {
+                okhttp3.Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .hostOnlyDomain(url.host)
+                    .path("/")
+                    .build()
+            }.getOrNull()
         }.orEmpty()
     }
 
@@ -91,14 +101,20 @@ class ServiceWebViews(private val context: Context) : WorkerBrowser {
      */
     fun isolationReport(): Map<String, String> {
         val probed = multiProfile ?: run {
-            val result = java.util.concurrent.atomic.AtomicReference("unknown (probe timed out)")
-            val done = CountDownLatch(1)
-            main.post {
-                result.set(runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE).toString() }.getOrElse { "unknown ($it)" })
-                done.countDown()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE).toString() }
+                    .getOrElse { "unknown ($it)" }
+                    .also { multiProfile = it }
+            } else {
+                val result = java.util.concurrent.atomic.AtomicReference("unknown (probe timed out)")
+                val done = CountDownLatch(1)
+                main.post {
+                    result.set(runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE).toString() }.getOrElse { "unknown ($it)" })
+                    done.countDown()
+                }
+                done.await(WIPE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                result.get().also { if (done.count == 0L) multiProfile = it }
             }
-            if (Looper.myLooper() != Looper.getMainLooper()) done.await(WIPE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            result.get().also { if (done.count == 0L) multiProfile = it }
         }
         val pkg = runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()
         return mapOf(

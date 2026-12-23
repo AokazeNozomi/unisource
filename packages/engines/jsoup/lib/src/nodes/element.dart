@@ -142,15 +142,6 @@ class Element extends Node {
     ];
   }
 
-  @override
-  List<Node> get childNodes {
-    final List<int> handles = parser.childNodeHandles(handle);
-    return <Node>[
-      for (final int h in handles)
-        if (parser.isTextNode(h)) TextNode.fromHandle(parser, h) else Element.fromHandle(parser, h),
-    ];
-  }
-
   // -- Mutation --
 
   @override

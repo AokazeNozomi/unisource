@@ -18,8 +18,8 @@ import 'package:aidoku_plugin_loader/testing.dart';
 import 'package:checks/checks.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:source_runtime/source_contracts.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_api/unisource_api.dart';
 import 'package:wasm_runner/wasm_runner.dart';
 
 /// A client that fails every request: these modules must not touch the net.
@@ -81,8 +81,9 @@ void main() {
     await check(plugin.getMangaDetails('k').timeout(_noHang)).throws<AidokuIsolateExitedException>();
   });
 
-  test('calls after dispose fail instead of hanging', () async {
+  test('calls after dispose fail instead of hanging and double-dispose is idempotent', () async {
     final AidokuPlugin plugin = await AidokuPlugin.fromAix(SyntheticAix.trapInSearch(), httpClient: _noNetwork);
+    plugin.dispose();
     plugin.dispose();
     await check(plugin.searchManga('x', 1).timeout(_noHang)).throws<AidokuIsolateExitedException>();
   });
@@ -90,10 +91,11 @@ void main() {
   test('response headers reach net::get_header (case-insensitive) and the rate limit spaces requests', () async {
     final client = _ProbeServer();
     final List<DateTime> sent = client.sent;
-    final printed = <String>[];
-    final AidokuPlugin plugin = await runZoned(
-      () => AidokuPlugin.fromAix(SyntheticAix.headerProbe(), httpClient: client),
-      zoneSpecification: ZoneSpecification(print: (_, _, _, String line) => printed.add(line)),
+    final logged = <String>[];
+    final AidokuPlugin plugin = await AidokuPlugin.fromAix(
+      SyntheticAix.headerProbe(),
+      httpClient: client,
+      onLog: logged.add,
     );
     addTearDown(plugin.dispose);
     const calls = 5;
@@ -103,7 +105,7 @@ void main() {
     // The log message travels on the same port after the reply; let it land.
     await Future<void>.delayed(const Duration(milliseconds: 200));
     check(
-      printed.where((String l) => l.startsWith('[wasm] [aidoku] ')).map((String l) => l.split('\n').first),
+      logged.where((String l) => l.startsWith('[wasm] [aidoku] ')).map((String l) => l.split('\n').first),
     ).deepEquals(<String>[for (var i = 1; i <= calls; i++) '[wasm] [aidoku] value-$i']);
 
     // 2 permits per second: request i waits for request i-2 to leave the window.

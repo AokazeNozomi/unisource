@@ -244,6 +244,11 @@ QJSD_API QjsdValue *qjsd_argv_at(QjsdValue *argv, int32_t index);
 QJSD_API QjsdValue *qjsd_throw(JSContext *ctx, QjsdValue *value);
 /* Throws an Error with `message`; returns the exception marker box. */
 QJSD_API QjsdValue *qjsd_throw_error(JSContext *ctx, const char *message);
+/* Throws an uncatchable InternalError with `message`; returns the exception marker box. */
+QJSD_API QjsdValue *qjsd_throw_uncatchable_error(JSContext *ctx,
+                                                 const char *message);
+/* Throws an uncatchable out-of-memory error; returns the exception marker box. */
+QJSD_API QjsdValue *qjsd_throw_out_of_memory(JSContext *ctx);
 
 #ifdef __cplusplus
 }

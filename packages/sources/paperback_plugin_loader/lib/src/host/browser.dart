@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:js_source_runtime/js_source_runtime.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// A failed browser step; [failure] is reported as the operation's failure.
 final class PaperbackBrowserException implements Exception {

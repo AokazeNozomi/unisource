@@ -13,8 +13,8 @@ import 'package:http/testing.dart';
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
 import 'package:paperback_plugin_loader/testing.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 import 'support/host_harness.dart';
 import 'support/paperback_scenarios.dart';

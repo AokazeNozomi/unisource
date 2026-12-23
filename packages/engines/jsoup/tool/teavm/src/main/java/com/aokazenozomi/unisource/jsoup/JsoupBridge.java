@@ -312,7 +312,7 @@ public class JsoupBridge {
     @JSExport
     public static void removeElement(int handle) {
         Element el = get(handle, Element.class);
-        if (el == null) return;
+        if (el == null || !el.hasParent()) return;
         el.remove();
     }
 
@@ -451,7 +451,10 @@ public class JsoupBridge {
     @JSExport
     public static void removeNode(int handle) {
         Object obj = store.get(handle);
-        if (obj instanceof Node) ((Node) obj).remove();
+        if (obj instanceof Node) {
+            Node node = (Node) obj;
+            if (node.hasParent()) node.remove();
+        }
     }
 
     // =========================================================================

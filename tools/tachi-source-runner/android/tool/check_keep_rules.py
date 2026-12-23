@@ -96,30 +96,31 @@ def main():
         report = Path(args[i + 1])
         del args[i:i + 2]
     dexdump, release, extensions = args[0], Path(args[1]), [Path(a) for a in args[2:]]
-    tmp = Path(tempfile.mkdtemp())
-    host = Model()
-    for d in dexes(release, tmp):
-        host.parse(dump(dexdump, d, False))
-    lines = []
-    missing_total = 0
-    for ext in extensions:
-        own = Model()
-        texts = [dump(dexdump, d, True) for d in dexes(ext, tmp)]
-        for t in texts:
-            own.parse(t)
-        refs = set()
-        for t in texts:
-            for line in t.splitlines():
-                if 'method@' in line or 'field@' in line:
-                    for m in REF.finditer(line):
-                        kind = 'methods' if 'method@' in line else 'fields'
-                        refs.add((m.group(1), f'{m.group(2)}:{m.group(3)}', kind))
-        external = sorted(r for r in refs if r[0] not in own.classes and not r[0].startswith('['))
-        hosted = [r for r in external if not r[0].startswith(FRAMEWORK)]
-        missing = [r for r in hosted if not host.resolves(*r)]
-        missing_total += len(missing)
-        lines.append(f'{ext.name}: {len(external)} external member refs, {len(hosted)} on the host (not framework), {len(missing)} unresolved')
-        lines += [f'  MISSING {c}.{m} ({k})' for c, m, k in missing]
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        host = Model()
+        for d in dexes(release, tmp):
+            host.parse(dump(dexdump, d, False))
+        lines = []
+        missing_total = 0
+        for ext in extensions:
+            own = Model()
+            texts = [dump(dexdump, d, True) for d in dexes(ext, tmp)]
+            for t in texts:
+                own.parse(t)
+            refs = set()
+            for t in texts:
+                for line in t.splitlines():
+                    if 'method@' in line or 'field@' in line:
+                        for m in REF.finditer(line):
+                            kind = 'methods' if 'method@' in line else 'fields'
+                            refs.add((m.group(1), f'{m.group(2)}:{m.group(3)}', kind))
+            external = sorted(r for r in refs if r[0] not in own.classes and not r[0].startswith('['))
+            hosted = [r for r in external if not r[0].startswith(FRAMEWORK)]
+            missing = [r for r in hosted if not host.resolves(*r)]
+            missing_total += len(missing)
+            lines.append(f'{ext.name}: {len(external)} external member refs, {len(hosted)} on the host (not framework), {len(missing)} unresolved')
+            lines += [f'  MISSING {c}.{m} ({k})' for c, m, k in missing]
     lines.append(f'TOTAL unresolved: {missing_total}')
     text = '\n'.join(lines) + '\n'
     print(text, end='')

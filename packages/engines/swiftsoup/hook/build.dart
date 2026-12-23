@@ -43,6 +43,17 @@ void main(List<String> args) async {
       throw StateError('Swift package not found at ${swiftDirFs.path}');
     }
 
+    final List<File> sourceFiles = _collectSwiftSources(swiftDirFs);
+    for (final file in sourceFiles) {
+      output.dependencies.add(file.uri);
+    }
+    final buildHookFile = File.fromUri(input.packageRoot.resolve('hook/build.dart'));
+    if (buildHookFile.existsSync()) {
+      output.dependencies.add(buildHookFile.uri);
+      sourceFiles.add(buildHookFile);
+    }
+    final DateTime latestSourceMod = _latestModified(sourceFiles);
+
     const libName = 'libSwiftSoupWrapper.dylib';
 
     final Uri libUri = await _swiftBuild(
@@ -50,6 +61,7 @@ void main(List<String> args) async {
       libName: libName,
       cacheDir: input.outputDirectoryShared,
       target: _AppleTarget.fromConfig(codeConfig),
+      latestSourceMod: latestSourceMod,
     );
 
     output.assets.code.add(
@@ -145,11 +157,42 @@ Future<String> _xcrun(List<String> args) async {
   return result.stdout.toString().trim();
 }
 
+List<File> _collectSwiftSources(Directory swiftDir) {
+  final files = <File>[];
+  for (final name in const <String>['Package.swift', 'Package.resolved', 'SwiftSoupBridge.h']) {
+    final file = File('${swiftDir.path}${Platform.pathSeparator}$name');
+    if (file.existsSync()) {
+      files.add(file);
+    }
+  }
+  final sourcesDir = Directory('${swiftDir.path}${Platform.pathSeparator}Sources');
+  if (sourcesDir.existsSync()) {
+    for (final FileSystemEntity entity in sourcesDir.listSync(recursive: true)) {
+      if (entity is File) {
+        files.add(entity);
+      }
+    }
+  }
+  return files;
+}
+
+DateTime _latestModified(List<File> files) {
+  var latest = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  for (final file in files) {
+    final DateTime modified = file.lastModifiedSync();
+    if (modified.isAfter(latest)) {
+      latest = modified;
+    }
+  }
+  return latest;
+}
+
 Future<Uri> _swiftBuild({
   required Directory swiftDir,
   required String libName,
   required Uri cacheDir,
   required _AppleTarget target,
+  required DateTime latestSourceMod,
 }) async {
   final String cacheKey = target.cacheKey;
   final buildCacheDir = Directory.fromUri(
@@ -158,7 +201,7 @@ Future<Uri> _swiftBuild({
   final cachedLib = File(
     '${buildCacheDir.path}${Platform.pathSeparator}$libName',
   );
-  if (cachedLib.existsSync()) {
+  if (cachedLib.existsSync() && !latestSourceMod.isAfter(cachedLib.lastModifiedSync())) {
     return cachedLib.uri;
   }
 

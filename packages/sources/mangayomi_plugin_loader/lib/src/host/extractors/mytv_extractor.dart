@@ -26,7 +26,8 @@ Future<List<MVideo>> extractMyTv(MangayomiExtractorContext ctx, String url) asyn
       // Non-XML response body.
     }
     return videos;
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

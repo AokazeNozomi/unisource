@@ -4,8 +4,8 @@ import 'dart:typed_data';
 
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
 import 'package:paperback_plugin_loader/testing.dart';
-import 'package:source_runtime/source_runtime.dart';
-import 'package:source_runtime_testing/capture.dart';
+import 'package:unisource_runner/unisource_runner.dart';
+import 'package:unisource_test/capture.dart';
 
 /// The fixed public query every Paperback qualification capture uses (the
 /// same title the Aidoku and Tachi captures use).

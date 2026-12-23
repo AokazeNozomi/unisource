@@ -57,7 +57,8 @@ abstract final class QuarkUcExtractors {
         }
       }
       return videos;
-    } on Object {
+    } on Object catch (e) {
+      if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
       return const <MVideo>[];
     }
   }
@@ -98,7 +99,8 @@ abstract final class QuarkUcExtractors {
           final fileName = (item['file_name'] ?? '').toString();
           if (fid.isNotEmpty) files.add('$fileName\$$fid');
         }
-      } on Object {
+      } on Object catch (e) {
+        if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
         // Continue to next share URL.
       }
     }

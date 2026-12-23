@@ -352,9 +352,9 @@ AidokuFilterValue _decodeAidokuFilterValue(PostcardReader r) {
     case 0: // Text: value: String
       raw = r.readString();
     case 1: // Sort: index: i32, ascending: bool
-      raw = (index: r.readVarInt(), ascending: r.readBool());
+      raw = (index: r.readSignedVarInt(), ascending: r.readBool());
     case 2: // Check: value: i32
-      raw = r.readVarInt();
+      raw = r.readSignedVarInt();
     case 3: // Select: value: String
       raw = r.readString();
     case 4: // MultiSelect: included: Vec<String>, excluded: Vec<String>

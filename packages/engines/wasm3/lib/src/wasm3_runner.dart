@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:typed_data' show Uint8List;
 
-import 'package:ffi/ffi.dart' show calloc, malloc;
+import 'package:ffi/ffi.dart' show Arena, Utf8, Utf8Pointer, calloc, malloc, using;
 import 'package:wasm3/src/wasm3_bindings.dart';
 import 'package:wasm3/src/wasm3_bindings_generated.dart';
 import 'package:wasm_runner/wasm_runner.dart';
@@ -26,6 +26,7 @@ class Wasm3Runner implements WasmRunner {
     required this._wasmBuf,
     required this._callable,
     required this._callbackIds,
+    required this._trapBuffer,
   });
 
   final Wasm3Bindings _bindings;
@@ -40,7 +41,10 @@ class Wasm3Runner implements WasmRunner {
   final ffi.NativeCallable<M3RawCallFn> _callable;
   // IDs registered in _callbackMap for this runner instance.
   final Set<int> _callbackIds;
+  // Owns native trap strings returned from host callbacks until `call` unwinds.
+  final _TrapBuffer _trapBuffer;
 
+  int _callDepth = 0;
   bool _disposed = false;
 
   // ---------------------------------------------------------------------------
@@ -95,16 +99,16 @@ class Wasm3Runner implements WasmRunner {
           _writeDefaultReturn(sp, m3_GetRetType(func, 0));
         }
       }
+      return ffi.nullptr;
     } on Object catch (e, st) {
-      if (retCount > 0) {
-        _writeDefaultReturn(sp, m3_GetRetType(func, 0));
-      }
       entry.onLog?.call(
         '[CB] ${e is Error ? 'error' : 'exception'} in host import '
         '${entry.name}: $e\n$st',
       );
+      return entry.trapBuffer
+          .record('[trap] host import ${entry.name} failed: $e', cause: e, stackTrace: st)
+          .cast<ffi.Void>();
     }
-    return ffi.nullptr;
   }
 
   // ---------------------------------------------------------------------------
@@ -126,90 +130,112 @@ class Wasm3Runner implements WasmRunner {
   }) async {
     final bindings = Wasm3Bindings();
     final ffi.Pointer<M3Environment> env = bindings.newEnvironment();
-    final ffi.Pointer<M3Runtime> rt = bindings.newRuntime(env, stackSize);
-
-    // Copy WASM bytes into a native buffer. wasm3 requires the buffer to
-    // remain valid for the lifetime of the module.
-    final ffi.Pointer<ffi.Uint8> wasmBuf = Wasm3Bindings.allocBytes(wasmBytes);
-
-    // Parse module.
-    final ffi.Pointer<ffi.Pointer<M3Module>> moduleOut = calloc<ffi.Pointer<M3Module>>();
-    try {
-      Wasm3Bindings.checkResult(
-        bindings.parseModule(env, moduleOut, wasmBuf, wasmBytes.length),
-        context: 'm3_ParseModule',
-      );
-    } on Object {
-      calloc.free(moduleOut);
-      malloc.free(wasmBuf);
-      bindings.freeRuntime(rt);
-      bindings.freeEnvironment(env);
-      rethrow;
+    if (env == ffi.nullptr) {
+      throw const WasmRuntimeException('m3_NewEnvironment failed');
     }
-    final ffi.Pointer<M3Module> mod = moduleOut.value;
-    calloc.free(moduleOut);
 
-    // Load module into runtime (transfers ownership).
+    ffi.Pointer<M3Runtime> rt = ffi.nullptr;
+    ffi.Pointer<M3Module> mod = ffi.nullptr;
+    var moduleLoaded = false;
+    ffi.Pointer<ffi.Uint8> wasmBuf = ffi.nullptr;
+    ffi.NativeCallable<M3RawCallFn>? callable;
+    final callbackIds = <int>{};
+    final trapBuffer = _TrapBuffer();
+
     try {
+      rt = bindings.newRuntime(env, stackSize);
+      if (rt == ffi.nullptr) {
+        throw const WasmRuntimeException('m3_NewRuntime failed');
+      }
+
+      // Copy WASM bytes into a native buffer. wasm3 requires the buffer to
+      // remain valid for the lifetime of the module.
+      wasmBuf = Wasm3Bindings.allocBytes(wasmBytes);
+
+      // Parse module.
+      mod = using((Arena arena) {
+        final ffi.Pointer<ffi.Pointer<M3Module>> moduleOut = arena<ffi.Pointer<M3Module>>();
+        Wasm3Bindings.checkResult(
+          bindings.parseModule(env, moduleOut, wasmBuf, wasmBytes.length),
+          context: 'm3_ParseModule',
+        );
+        return moduleOut.value;
+      });
+      if (mod == ffi.nullptr) {
+        throw const WasmRuntimeException('m3_ParseModule returned null module');
+      }
+
+      // Load module into runtime (transfers ownership on success).
       Wasm3Bindings.checkResult(
         bindings.loadModule(rt, mod),
         context: 'm3_LoadModule',
       );
+      moduleLoaded = true;
+
+      // Create the shared NativeCallable for all host import callbacks.
+      callable = ffi.NativeCallable<M3RawCallFn>.isolateLocal(_rawCallback);
+
+      // Link host function imports. wasm3 doesn't support wildcard linking, so
+      // we parse the WASM import section to enumerate function imports, then
+      // link stubs for unmatched ones and Dart functions for matched ones.
+      final List<({String module, String name})> wasmImports = _parseImportSection(wasmBytes);
+
+      for (final (:String module, :String name) in wasmImports) {
+        final Function? dartFn = imports[module]?[name];
+        final int id = _nextCallbackId++;
+        _callbackMap[id] = _CallbackEntry(
+          fn: dartFn,
+          onLog: onLog,
+          name: '$module::$name',
+          trapBuffer: trapBuffer,
+        );
+        callbackIds.add(id);
+
+        using((Arena arena) {
+          final ffi.Pointer<ffi.Char> modNamePtr = _allocString(module, arena);
+          final ffi.Pointer<ffi.Char> fnNamePtr = _allocString(name, arena);
+          Wasm3Bindings.checkResult(
+            bindings.linkRawFunctionEx(
+              mod,
+              modNamePtr,
+              fnNamePtr,
+              ffi.nullptr.cast(), // wildcard signature
+              callable!.nativeFunction,
+              ffi.Pointer<ffi.Void>.fromAddress(id),
+            ),
+            context: 'linking "$module::$name"',
+          );
+        });
+      }
+
+      return Wasm3Runner._(
+        bindings: bindings,
+        environment: env,
+        runtime: rt,
+        module: mod,
+        wasmBuf: wasmBuf,
+        callable: callable,
+        callbackIds: callbackIds,
+        trapBuffer: trapBuffer,
+      );
     } on Object {
-      bindings.freeModule(mod);
-      malloc.free(wasmBuf);
-      bindings.freeRuntime(rt);
+      for (final id in callbackIds) {
+        _callbackMap.remove(id);
+      }
+      trapBuffer.clear();
+      callable?.close();
+      if (!moduleLoaded && mod != ffi.nullptr) {
+        bindings.freeModule(mod);
+      }
+      if (rt != ffi.nullptr) {
+        bindings.freeRuntime(rt);
+      }
       bindings.freeEnvironment(env);
+      if (wasmBuf != ffi.nullptr) {
+        malloc.free(wasmBuf);
+      }
       rethrow;
     }
-
-    // Create the shared NativeCallable for all host import callbacks.
-    final callable = ffi.NativeCallable<M3RawCallFn>.isolateLocal(
-      _rawCallback,
-    );
-    final callbackIds = <int>{};
-
-    // Link host imports. wasm3 doesn't support wildcard linking, so we parse
-    // the WASM import section to enumerate all (module, function) pairs, then
-    // link stubs for unmatched ones and Dart functions for matched ones.
-    final List<({String module, String name})> wasmImports = _parseImportSection(wasmBytes);
-
-    for (final (:String module, :String name) in wasmImports) {
-      final Function? dartFn = imports[module]?[name];
-      final int id = _nextCallbackId++;
-      _callbackMap[id] = _CallbackEntry(
-        fn: dartFn,
-        onLog: onLog,
-        name: '$module::$name',
-      );
-      callbackIds.add(id);
-
-      final ffi.Pointer<ffi.Char> modNamePtr = Wasm3Bindings.allocString(
-        module,
-      );
-      final ffi.Pointer<ffi.Char> fnNamePtr = Wasm3Bindings.allocString(name);
-      bindings.linkRawFunctionEx(
-        mod,
-        modNamePtr,
-        fnNamePtr,
-        ffi.nullptr.cast(), // wildcard signature
-        callable.nativeFunction,
-        ffi.Pointer<ffi.Void>.fromAddress(id),
-      );
-      calloc
-        ..free(modNamePtr)
-        ..free(fnNamePtr);
-    }
-
-    return Wasm3Runner._(
-      bindings: bindings,
-      environment: env,
-      runtime: rt,
-      module: mod,
-      wasmBuf: wasmBuf,
-      callable: callable,
-      callbackIds: callbackIds,
-    );
   }
 
   // ---------------------------------------------------------------------------
@@ -219,123 +245,133 @@ class Wasm3Runner implements WasmRunner {
   @override
   dynamic call(String name, List<Object?> args) {
     _checkNotDisposed();
-    final ffi.Pointer<ffi.Pointer<M3Function>> funcOut = calloc<ffi.Pointer<M3Function>>();
-    final ffi.Pointer<ffi.Char> namePtr = Wasm3Bindings.allocString(name);
 
-    try {
+    final ffi.Pointer<M3Function> func = using((Arena arena) {
+      final ffi.Pointer<ffi.Pointer<M3Function>> funcOut = arena<ffi.Pointer<M3Function>>();
+      final ffi.Pointer<ffi.Char> namePtr = _allocString(name, arena);
       Wasm3Bindings.checkResult(
         _bindings.findFunction(funcOut, _runtime, namePtr),
         context: 'finding export "$name"',
       );
-    } on Object {
-      calloc
-        ..free(funcOut)
-        ..free(namePtr);
-      rethrow;
-    }
-    final ffi.Pointer<M3Function> func = funcOut.value;
-    calloc
-      ..free(funcOut)
-      ..free(namePtr);
+      return funcOut.value;
+    });
 
-    // m3_Call takes an array of pointers-to-values.
-    // Allocate a native slot per argument.
-    final ffi.Pointer<ffi.Pointer<ffi.Void>> argPtrs = calloc<ffi.Pointer<ffi.Void>>(args.isEmpty ? 1 : args.length);
-    final argSlots = <ffi.Pointer<ffi.Void>>[];
-
-    for (var i = 0; i < args.length; i++) {
-      final Object? arg = args[i];
-      if (arg is int) {
-        // Determine arg type to choose correct native width.
-        final M3ValueType type = _bindings.getArgType(func, i);
-        if (type == M3ValueType.c_m3Type_i64) {
-          final ffi.Pointer<ffi.Int64> slot = calloc<ffi.Int64>();
-          slot.value = arg;
-          (argPtrs + i).value = slot.cast();
-          argSlots.add(slot.cast());
-        } else {
-          // Default to i32.
-          final ffi.Pointer<ffi.Int32> slot = calloc<ffi.Int32>();
-          slot.value = arg;
-          (argPtrs + i).value = slot.cast();
-          argSlots.add(slot.cast());
-        }
-      } else if (arg is double) {
-        final M3ValueType type = _bindings.getArgType(func, i);
-        if (type == M3ValueType.c_m3Type_f32) {
-          final ffi.Pointer<ffi.Float> slot = calloc<ffi.Float>();
-          slot.value = arg;
-          (argPtrs + i).value = slot.cast();
-          argSlots.add(slot.cast());
-        } else {
-          final ffi.Pointer<ffi.Double> slot = calloc<ffi.Double>();
-          slot.value = arg;
-          (argPtrs + i).value = slot.cast();
-          argSlots.add(slot.cast());
-        }
-      }
-    }
-
-    try {
-      Wasm3Bindings.checkResult(
-        _bindings.call(func, args.length, argPtrs),
-        context: 'calling "$name"',
+    final int expectedArgs = _bindings.getArgCount(func);
+    if (args.length != expectedArgs) {
+      throw WasmRuntimeException(
+        'calling "$name": expected $expectedArgs arguments, got ${args.length}',
       );
-    } on Object {
-      for (final slot in argSlots) {
-        calloc.free(slot);
+    }
+
+    _callDepth++;
+    try {
+      using((Arena arena) {
+        final ffi.Pointer<ffi.Pointer<ffi.Void>> argPtrs = arena<ffi.Pointer<ffi.Void>>(
+          args.isEmpty ? 1 : args.length,
+        );
+
+        for (var i = 0; i < args.length; i++) {
+          final Object? arg = args[i];
+          if (arg is! num) {
+            throw WasmRuntimeException(
+              'calling "$name": argument $i must be int or double, got ${arg.runtimeType}',
+            );
+          }
+          final M3ValueType type = _bindings.getArgType(func, i);
+          switch (type) {
+            case M3ValueType.c_m3Type_i32:
+              if (arg is double && !arg.isFinite) {
+                throw WasmRuntimeException('calling "$name": argument $i is not a finite integer');
+              }
+              final ffi.Pointer<ffi.Int32> slot = arena<ffi.Int32>();
+              slot.value = arg.toInt();
+              (argPtrs + i).value = slot.cast();
+            case M3ValueType.c_m3Type_i64:
+              if (arg is double && !arg.isFinite) {
+                throw WasmRuntimeException('calling "$name": argument $i is not a finite integer');
+              }
+              final ffi.Pointer<ffi.Int64> slot = arena<ffi.Int64>();
+              slot.value = arg.toInt();
+              (argPtrs + i).value = slot.cast();
+            case M3ValueType.c_m3Type_f32:
+              final ffi.Pointer<ffi.Float> slot = arena<ffi.Float>();
+              slot.value = arg.toDouble();
+              (argPtrs + i).value = slot.cast();
+            case M3ValueType.c_m3Type_f64:
+              final ffi.Pointer<ffi.Double> slot = arena<ffi.Double>();
+              slot.value = arg.toDouble();
+              (argPtrs + i).value = slot.cast();
+            default:
+              throw WasmRuntimeException('calling "$name": unsupported argument type $type at index $i');
+          }
+        }
+
+        final M3Result result = _bindings.call(func, args.length, argPtrs);
+        if (result != ffi.nullptr) {
+          if (_trapBuffer.matches(result)) {
+            final String msg = result.cast<Utf8>().toDartString();
+            throw WasmTrapException(
+              'calling "$name": $msg',
+              cause: _trapBuffer.lastCause,
+              stackTrace: _trapBuffer.lastStackTrace,
+            );
+          }
+          Wasm3Bindings.checkResult(result, context: 'calling "$name"');
+        }
+      });
+
+      // Read return value.
+      final int retCount = _bindings.getRetCount(func);
+      if (retCount == 0) return null;
+
+      final M3ValueType retType = _bindings.getRetType(func, 0);
+      return _readResult(func, retType);
+    } finally {
+      _callDepth--;
+      if (_callDepth == 0) {
+        _trapBuffer.clear();
       }
-      calloc.free(argPtrs);
-      rethrow;
     }
-
-    for (final slot in argSlots) {
-      calloc.free(slot);
-    }
-    calloc.free(argPtrs);
-
-    // Read return value.
-    final int retCount = _bindings.getRetCount(func);
-    if (retCount == 0) return null;
-
-    final M3ValueType retType = _bindings.getRetType(func, 0);
-    return _readResult(func, retType);
   }
 
   @override
   Uint8List readMemory(int offset, int length) {
     _checkNotDisposed();
-    if (length == 0) return Uint8List(0);
     final int size = memorySize;
-    if (offset < 0 || length < 0 || offset + length > size) {
+    if (offset < 0 || length < 0 || offset > size || length > size - offset) {
       throw WasmRuntimeException(
         'readMemory($offset, $length): out of bounds ($size bytes)',
       );
     }
-    final ffi.Pointer<ffi.Uint32> sizeOut = calloc<ffi.Uint32>();
-    final ffi.Pointer<ffi.Uint8> mem = _bindings.getMemory(_runtime, sizeOut);
-    calloc.free(sizeOut);
-    return Uint8List.fromList(
-      List<int>.generate(length, (int i) => (mem + offset + i).value),
-    );
+    if (length == 0) return Uint8List(0);
+    return using((Arena arena) {
+      final ffi.Pointer<ffi.Uint32> sizeOut = arena<ffi.Uint32>();
+      final ffi.Pointer<ffi.Uint8> mem = _bindings.getMemory(_runtime, sizeOut);
+      if (mem == ffi.nullptr) {
+        throw const WasmRuntimeException('readMemory: WASM linear memory is not allocated');
+      }
+      return Uint8List.fromList(mem.asTypedList(size).sublist(offset, offset + length));
+    });
   }
 
   @override
   void writeMemory(int offset, Uint8List bytes) {
     _checkNotDisposed();
-    if (bytes.isEmpty) return;
     final int size = memorySize;
-    if (offset < 0 || offset + bytes.length > size) {
+    if (offset < 0 || offset > size || bytes.length > size - offset) {
       throw WasmRuntimeException(
         'writeMemory($offset, ${bytes.length}): out of bounds ($size bytes)',
       );
     }
-    final ffi.Pointer<ffi.Uint32> sizeOut = calloc<ffi.Uint32>();
-    final ffi.Pointer<ffi.Uint8> mem = _bindings.getMemory(_runtime, sizeOut);
-    calloc.free(sizeOut);
-    for (var i = 0; i < bytes.length; i++) {
-      (mem + offset + i).value = bytes[i];
-    }
+    if (bytes.isEmpty) return;
+    using((Arena arena) {
+      final ffi.Pointer<ffi.Uint32> sizeOut = arena<ffi.Uint32>();
+      final ffi.Pointer<ffi.Uint8> mem = _bindings.getMemory(_runtime, sizeOut);
+      if (mem == ffi.nullptr) {
+        throw const WasmRuntimeException('writeMemory: WASM linear memory is not allocated');
+      }
+      mem.asTypedList(size).setRange(offset, offset + bytes.length, bytes);
+    });
   }
 
   @override
@@ -353,6 +389,7 @@ class Wasm3Runner implements WasmRunner {
     for (final int id in _callbackIds) {
       _callbackMap.remove(id);
     }
+    _trapBuffer.clear();
 
     _callable.close();
     // Runtime owns the module — freeRuntime frees both.
@@ -369,52 +406,43 @@ class Wasm3Runner implements WasmRunner {
     if (_disposed) throw const WasmRuntimeException('Runner is disposed');
   }
 
+  static ffi.Pointer<ffi.Char> _allocString(String s, Arena arena) {
+    final List<int> encoded = utf8.encode(s);
+    final ffi.Pointer<ffi.Uint8> buf = arena<ffi.Uint8>(encoded.length + 1);
+    buf.asTypedList(encoded.length).setAll(0, encoded);
+    buf[encoded.length] = 0;
+    return buf.cast<ffi.Char>();
+  }
+
   /// Read a single return value from a function after m3_Call.
   Object? _readResult(ffi.Pointer<M3Function> func, M3ValueType retType) {
-    switch (retType) {
-      case M3ValueType.c_m3Type_i32:
-        final ffi.Pointer<ffi.Int32> slot = calloc<ffi.Int32>();
-        final ffi.Pointer<ffi.Pointer<ffi.Void>> retPtrs = calloc<ffi.Pointer<ffi.Void>>();
-        retPtrs.value = slot.cast();
-        _bindings.getResults(func, 1, retPtrs);
-        final int value = slot.value;
-        calloc
-          ..free(slot)
-          ..free(retPtrs);
-        return value;
-      case M3ValueType.c_m3Type_i64:
-        final ffi.Pointer<ffi.Int64> slot = calloc<ffi.Int64>();
-        final ffi.Pointer<ffi.Pointer<ffi.Void>> retPtrs = calloc<ffi.Pointer<ffi.Void>>();
-        retPtrs.value = slot.cast();
-        _bindings.getResults(func, 1, retPtrs);
-        final int value = slot.value;
-        calloc
-          ..free(slot)
-          ..free(retPtrs);
-        return value;
-      case M3ValueType.c_m3Type_f32:
-        final ffi.Pointer<ffi.Float> slot = calloc<ffi.Float>();
-        final ffi.Pointer<ffi.Pointer<ffi.Void>> retPtrs = calloc<ffi.Pointer<ffi.Void>>();
-        retPtrs.value = slot.cast();
-        _bindings.getResults(func, 1, retPtrs);
-        final double value = slot.value;
-        calloc
-          ..free(slot)
-          ..free(retPtrs);
-        return value;
-      case M3ValueType.c_m3Type_f64:
-        final ffi.Pointer<ffi.Double> slot = calloc<ffi.Double>();
-        final ffi.Pointer<ffi.Pointer<ffi.Void>> retPtrs = calloc<ffi.Pointer<ffi.Void>>();
-        retPtrs.value = slot.cast();
-        _bindings.getResults(func, 1, retPtrs);
-        final double value = slot.value;
-        calloc
-          ..free(slot)
-          ..free(retPtrs);
-        return value;
-      default:
-        return null;
-    }
+    return using((Arena arena) {
+      final ffi.Pointer<ffi.Pointer<ffi.Void>> retPtrs = arena<ffi.Pointer<ffi.Void>>();
+      switch (retType) {
+        case M3ValueType.c_m3Type_i32:
+          final ffi.Pointer<ffi.Int32> slot = arena<ffi.Int32>();
+          retPtrs.value = slot.cast();
+          Wasm3Bindings.checkResult(_bindings.getResults(func, 1, retPtrs), context: 'm3_GetResults');
+          return slot.value;
+        case M3ValueType.c_m3Type_i64:
+          final ffi.Pointer<ffi.Int64> slot = arena<ffi.Int64>();
+          retPtrs.value = slot.cast();
+          Wasm3Bindings.checkResult(_bindings.getResults(func, 1, retPtrs), context: 'm3_GetResults');
+          return slot.value;
+        case M3ValueType.c_m3Type_f32:
+          final ffi.Pointer<ffi.Float> slot = arena<ffi.Float>();
+          retPtrs.value = slot.cast();
+          Wasm3Bindings.checkResult(_bindings.getResults(func, 1, retPtrs), context: 'm3_GetResults');
+          return slot.value;
+        case M3ValueType.c_m3Type_f64:
+          final ffi.Pointer<ffi.Double> slot = arena<ffi.Double>();
+          retPtrs.value = slot.cast();
+          Wasm3Bindings.checkResult(_bindings.getResults(func, 1, retPtrs), context: 'm3_GetResults');
+          return slot.value;
+        default:
+          return null;
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -498,31 +526,46 @@ class Wasm3Runner implements WasmRunner {
 // Internal types
 // ---------------------------------------------------------------------------
 
-/// Parse the WASM binary import section to enumerate all imports.
+/// Parse the WASM binary import section to enumerate all function imports.
 ///
-/// Returns a list of (module, name) pairs for all function imports declared
-/// in the binary. wasm3 requires exact (module, function) pairs for linking —
-/// wildcard names are not supported.
+/// Returns a list of (module, name) pairs for function imports (`kind == 0x00`)
+/// declared in the binary. wasm3 requires exact (module, function) pairs for
+/// linking — wildcard names are not supported.
 List<({String module, String name})> _parseImportSection(Uint8List bytes) {
+  if (bytes.length < 8) return const [];
   var offset = 8; // Skip WASM magic + version header.
 
-  int readByte() => bytes[offset++];
+  int readByte() {
+    if (offset >= bytes.length) {
+      throw const WasmRuntimeException('Unexpected end of WASM binary while reading import section');
+    }
+    return bytes[offset++];
+  }
 
-  /// Read an unsigned LEB128 varint.
+  /// Read an unsigned 32-bit LEB128 varint with overflow and bounds guards.
   int readLeb128() {
     var result = 0;
     var shift = 0;
     while (true) {
       final int byte = readByte();
+      if (shift == 28 && (byte & 0xf0) != 0) {
+        throw const WasmRuntimeException('LEB128 integer overflow in WASM binary');
+      }
       result |= (byte & 0x7f) << shift;
       if (byte & 0x80 == 0) break;
       shift += 7;
+      if (shift >= 35) {
+        throw const WasmRuntimeException('LEB128 integer overflow in WASM binary');
+      }
     }
     return result;
   }
 
   String readString() {
     final int len = readLeb128();
+    if (len < 0 || len > bytes.length - offset) {
+      throw const WasmRuntimeException('Invalid UTF-8 string length in WASM import section');
+    }
     final String s = utf8.decode(bytes.sublist(offset, offset + len));
     offset += len;
     return s;
@@ -531,6 +574,9 @@ List<({String module, String name})> _parseImportSection(Uint8List bytes) {
   while (offset < bytes.length) {
     final int sectionId = readByte();
     final int sectionSize = readLeb128();
+    if (sectionSize < 0 || sectionSize > bytes.length - offset) {
+      throw const WasmRuntimeException('Invalid section size in WASM binary');
+    }
     final int sectionEnd = offset + sectionSize;
 
     if (sectionId != 2) {
@@ -544,27 +590,31 @@ List<({String module, String name})> _parseImportSection(Uint8List bytes) {
     final imports = <({String module, String name})>[];
 
     for (var i = 0; i < count; i++) {
+      if (offset >= sectionEnd) {
+        throw const WasmRuntimeException('Truncated WASM import section');
+      }
       final String module = readString();
       final String name = readString();
       final int kind = readByte();
-      // Skip the import descriptor based on kind.
       switch (kind) {
         case 0x00: // func — type index (varint)
           readLeb128();
+          imports.add((module: module, name: name));
         case 0x01: // table — elemtype (byte) + limits
           readByte(); // elemtype
-          final int hasMax = readByte();
+          final int flags = readByte();
           readLeb128(); // min
-          if (hasMax == 1) readLeb128(); // max
+          if ((flags & 0x01) != 0) readLeb128(); // max
         case 0x02: // memory — limits
-          final int hasMax = readByte();
+          final int flags = readByte();
           readLeb128(); // min
-          if (hasMax == 1) readLeb128(); // max
+          if ((flags & 0x01) != 0) readLeb128(); // max
         case 0x03: // global — valtype (byte) + mutability (byte)
           readByte(); // valtype
           readByte(); // mut
+        default:
+          throw WasmRuntimeException('Unsupported WASM import kind: $kind');
       }
-      imports.add((module: module, name: name));
     }
 
     return imports;
@@ -573,14 +623,44 @@ List<({String module, String name})> _parseImportSection(Uint8List bytes) {
   return const [];
 }
 
+class _TrapBuffer {
+  final List<ffi.Pointer<ffi.Char>> _ptrs = <ffi.Pointer<ffi.Char>>[];
+  int? _lastAddress;
+  Object? lastCause;
+  StackTrace? lastStackTrace;
+
+  ffi.Pointer<ffi.Char> record(String message, {Object? cause, StackTrace? stackTrace}) {
+    final ffi.Pointer<ffi.Char> ptr = Wasm3Bindings.allocString(message);
+    _ptrs.add(ptr);
+    _lastAddress = ptr.address;
+    lastCause = cause;
+    lastStackTrace = stackTrace;
+    return ptr;
+  }
+
+  bool matches(M3Result result) => _lastAddress != null && result.address == _lastAddress;
+
+  void clear() {
+    for (final ffi.Pointer<ffi.Char> ptr in _ptrs) {
+      calloc.free(ptr);
+    }
+    _ptrs.clear();
+    _lastAddress = null;
+    lastCause = null;
+    lastStackTrace = null;
+  }
+}
+
 class _CallbackEntry {
   const _CallbackEntry({
     required this.fn,
     required this.onLog,
     required this.name,
+    required this.trapBuffer,
   });
 
   final Function? fn;
   final void Function(String message)? onLog;
   final String name;
+  final _TrapBuffer trapBuffer;
 }

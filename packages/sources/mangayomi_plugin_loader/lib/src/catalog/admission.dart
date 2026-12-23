@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:mangayomi_plugin_loader/src/catalog/catalog.dart';
 import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Lowercase hex SHA-256 of [bytes].
 String mangayomiSourceDigest(List<int> bytes) => sha256.convert(bytes).toString();

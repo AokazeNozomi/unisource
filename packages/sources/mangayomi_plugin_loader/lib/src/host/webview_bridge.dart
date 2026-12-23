@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:js_source_runtime/js_source_runtime.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Runs Mangayomi's `evaluateJavascriptViaWebview(url, headers, scripts, time)`
 /// and Cloudflare challenge resolution over a [BrowserPort].

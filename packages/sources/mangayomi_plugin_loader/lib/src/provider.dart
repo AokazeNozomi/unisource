@@ -17,7 +17,7 @@ import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_source.dart';
 import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Decides whether a Mangayomi source artifact may run for `(trustKey, fingerprint)`.
 typedef MangayomiTrustCheck = Future<TrustFailure?> Function(Uri trustKey, String fingerprint);
@@ -69,18 +69,30 @@ final class MangayomiSourceProvider implements SourceProvider {
     MangayomiItemType itemType = MangayomiItemType.manga,
     CancellationToken? cancel,
   }) async {
+    if (cancel != null && cancel.isCancelled) {
+      return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+    }
     final Uri url = MangayomiCatalog.catalogUrl(repository, itemType: itemType);
     try {
-      final http.Response response = await client.get(url);
+      final http.Response? response = await _getWithCancel(url, cancel);
+      if (response == null) {
+        return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel?.reason ?? 'cancelled'));
+      }
       if (response.statusCode != 200) {
         return SourceFailed<MangayomiCatalog>(SourceErrorFailure('Catalog $url answered HTTP ${response.statusCode}'));
       }
       String? repoJson;
       try {
         final Uri repoUrl = MangayomiCatalog.normalizeRepository(repository).resolve('repo.json');
-        final http.Response repoRes = await client.get(repoUrl);
+        final http.Response? repoRes = await _getWithCancel(repoUrl, cancel);
+        if (repoRes == null) {
+          return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel?.reason ?? 'cancelled'));
+        }
         if (repoRes.statusCode == 200) repoJson = utf8.decode(repoRes.bodyBytes, allowMalformed: true);
       } on Object {
+        if (cancel != null && cancel.isCancelled) {
+          return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+        }
         // Optional repo.json metadata.
       }
       final MangayomiCatalog catalog = MangayomiCatalog.parse(
@@ -96,8 +108,26 @@ final class MangayomiSourceProvider implements SourceProvider {
     } on FormatException catch (e) {
       return SourceFailed<MangayomiCatalog>(UnsupportedApiFailure('Catalog $url: ${e.message}'));
     } on Object catch (e) {
+      if (cancel != null && cancel.isCancelled) {
+        return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
       return SourceFailed<MangayomiCatalog>(SourceErrorFailure('Catalog $url could not be fetched: $e'));
     }
+  }
+
+  Future<http.Response?> _getWithCancel(Uri url, CancellationToken? cancel) async {
+    if (cancel != null && cancel.isCancelled) return null;
+    final Future<http.Response> req = client.get(url);
+    if (cancel == null) return req;
+    final http.Response? res = await Future.any<http.Response?>(<Future<http.Response?>>[
+      req,
+      cancel.whenCancelled.then((_) => null),
+    ]);
+    if (cancel.isCancelled || res == null) {
+      unawaited(req.then((_) {}, onError: (Object _, StackTrace _) {}));
+      return null;
+    }
+    return res;
   }
 
   /// Catalog entry behind [packageId] seen by [fetchCatalog].
@@ -183,6 +213,8 @@ final class MangayomiSourceProvider implements SourceProvider {
       artifact: artifact.binding,
     );
 
+    void Function()? pauseWorkerDeadline;
+    void Function()? resumeWorkerDeadline;
     final BrowserPort? port = browserPort;
     final MangayomiHostBrowser? browser = port == null
         ? null
@@ -191,6 +223,8 @@ final class MangayomiSourceProvider implements SourceProvider {
             source: identity,
             interactionTimeout: interactionTimeout,
             cloudflareAutoSolveWait: cloudflareAutoSolveWait,
+            pauseDeadline: () => pauseWorkerDeadline?.call(),
+            resumeDeadline: () => resumeWorkerDeadline?.call(),
           );
     final mangayomiHttp = MangayomiHttp(
       _siteClient,
@@ -198,9 +232,9 @@ final class MangayomiSourceProvider implements SourceProvider {
       cloudflareSolver: browser?.solveCloudflare,
     );
 
-    final _MangayomiWorkerAdapter adapter = switch (entry.language) {
-      MangayomiSourceLanguage.javascript => _JsWorkerAdapter(
-        await MangayomiJsIsolateHost.spawn(
+    final _MangayomiWorkerAdapter adapter = await switch (entry.language) {
+      MangayomiSourceLanguage.javascript => () async {
+        final MangayomiJsIsolateHost jsHost = await MangayomiJsIsolateHost.spawn(
           limits: limits,
           http: mangayomiHttp,
           browser: browser,
@@ -208,10 +242,13 @@ final class MangayomiSourceProvider implements SourceProvider {
           hlsProxyResolver: hlsProxyResolver,
           onLog: onLog,
           onSecret: onSecret,
-        ),
-      ),
-      MangayomiSourceLanguage.dart => _DartWorkerAdapter(
-        await MangayomiDartIsolateHost.spawn(
+        );
+        pauseWorkerDeadline = jsHost.pauseDeadline;
+        resumeWorkerDeadline = jsHost.resumeDeadline;
+        return _JsWorkerAdapter(jsHost);
+      }(),
+      MangayomiSourceLanguage.dart => () async {
+        final MangayomiDartIsolateHost dartHost = await MangayomiDartIsolateHost.spawn(
           limits: limits,
           http: mangayomiHttp,
           browser: browser,
@@ -219,8 +256,11 @@ final class MangayomiSourceProvider implements SourceProvider {
           hlsProxyResolver: hlsProxyResolver,
           onLog: onLog,
           onSecret: onSecret,
-        ),
-      ),
+        );
+        pauseWorkerDeadline = dartHost.pauseDeadline;
+        resumeWorkerDeadline = dartHost.resumeDeadline;
+        return _DartWorkerAdapter(dartHost);
+      }(),
     };
 
     final SourceOutcome<MangayomiLoadedInfo> loaded = await adapter.load(

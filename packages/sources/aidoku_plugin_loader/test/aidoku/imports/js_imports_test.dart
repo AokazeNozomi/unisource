@@ -105,5 +105,9 @@ void main() {
       check(evalJs('function r() { return r() + 1; } r()')).isNull();
       check(evalJs('"alive"')).equals('alive');
     });
+
+    test('memory exhaustion is bounded and returns MissingResult without crashing', () {
+      check(evalJs('var a = []; while (true) { a.push("x".repeat(1024 * 1024)); }')).isNull();
+    });
   });
 }

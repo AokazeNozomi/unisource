@@ -1,15 +1,16 @@
 @TestOn('vm')
 library;
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:checks/checks.dart';
 import 'package:crypto/crypto.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
 import 'package:tachi_plugin_loader/testing.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 void main() {
   // Synthetic ZIP header + payload constructed in memory (no checked-in binary fixtures).
@@ -68,6 +69,30 @@ void main() {
         TachiArtifactChoice(kind: TachiArtifactKind.jar, url: Uri.parse('https://example.invalid/x.jar')),
       );
       check(outcome).isA<SourceFailed<Uint8List>>();
+    });
+
+    test('download respects pre-cancelled and mid-flight cancellation tokens', () async {
+      final slowStore = TachiArtifactStore(
+        cache: ArtifactCache(Directory('${temp.path}/cache_cancel')),
+        fetch: (Uri _) => Completer<Uint8List>().future,
+      );
+      final choice = TachiArtifactChoice(kind: TachiArtifactKind.jar, url: Uri.parse('https://example.test/a.jar'));
+
+      final preCancelled = CancellationSource()..cancel('already stopped');
+      final SourceOutcome<Uint8List> preOutcome = await slowStore.download(choice, cancel: preCancelled.token);
+      check(preOutcome)
+          .isA<SourceFailed<Uint8List>>()
+          .has((SourceFailed<Uint8List> f) => f.failure, 'failure')
+          .isA<CancelledFailure>();
+
+      final midSource = CancellationSource();
+      final Future<SourceOutcome<Uint8List>> pending = slowStore.download(choice, cancel: midSource.token);
+      midSource.cancel('mid-flight');
+      final SourceOutcome<Uint8List> midOutcome = await pending;
+      check(midOutcome)
+          .isA<SourceFailed<Uint8List>>()
+          .has((SourceFailed<Uint8List> f) => f.failure, 'failure')
+          .isA<CancelledFailure>();
     });
   });
 }

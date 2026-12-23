@@ -1,31 +1,15 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:meta/meta.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:tachi_plugin_loader/src/catalog.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
-/// Which artifact kind to load (KTD5): the repository JAR when the index
-/// publishes one, the APK otherwise. A per-package override wins over a
-/// per-repository one, which wins over [all]; a forced kind the index does
-/// not publish is a typed failure, never a silent switch to the other kind.
-@immutable
-final class TachiArtifactPolicy {
-  const TachiArtifactPolicy({
-    this.all,
-    this.repositories = const <Uri, TachiArtifactKind>{},
-    this.packages = const <String, TachiArtifactKind>{},
-  });
+export 'package:unisource_api/unisource_api.dart' show TachiArtifactPolicy;
 
-  /// Forced kind for every repository.
-  final TachiArtifactKind? all;
-
-  /// Forced kind by canonical repository URL ([tachiRepositoryBase]).
-  final Map<Uri, TachiArtifactKind> repositories;
-
-  /// Forced kind by repository package identifier.
-  final Map<String, TachiArtifactKind> packages;
-
+/// Selection operations on [TachiArtifactPolicy] against a [TachiPackageListing].
+extension TachiArtifactPolicySelection on TachiArtifactPolicy {
   /// The kind forced for [listing], or `null` when none is.
   TachiArtifactKind? forcedFor(TachiPackageListing listing) =>
       packages[listing.packageId] ?? repositories[listing.repository.baseUrl] ?? all;
@@ -76,11 +60,29 @@ final class TachiArtifactStore {
   final ArtifactCache cache;
   final TachiFetch fetch;
 
-  /// Downloads [choice]; transport failures are typed.
-  Future<SourceOutcome<Uint8List>> download(TachiArtifactChoice choice) async {
+  /// Downloads [choice]; transport failures and cancellations are typed.
+  Future<SourceOutcome<Uint8List>> download(TachiArtifactChoice choice, {CancellationToken? cancel}) async {
+    if (cancel != null && cancel.isCancelled) {
+      return SourceFailed<Uint8List>(CancelledFailure(cancel.reason ?? 'cancelled'));
+    }
     try {
-      return SourceSuccess<Uint8List>(await fetch(choice.url));
+      final Future<Uint8List> request = fetch(choice.url);
+      if (cancel == null) {
+        return SourceSuccess<Uint8List>(await request);
+      }
+      final Uint8List? bytes = await Future.any<Uint8List?>(<Future<Uint8List?>>[
+        request,
+        cancel.whenCancelled.then((_) => null),
+      ]);
+      if (cancel.isCancelled || bytes == null) {
+        unawaited(request.then((_) {}, onError: (Object _, StackTrace _) {}));
+        return SourceFailed<Uint8List>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
+      return SourceSuccess<Uint8List>(bytes);
     } on Exception catch (e) {
+      if (cancel != null && cancel.isCancelled) {
+        return SourceFailed<Uint8List>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
       return SourceFailed<Uint8List>(SourceErrorFailure('Download of ${choice.url} failed: $e'));
     }
   }

@@ -1,6 +1,6 @@
 import 'package:mangayomi_plugin_loader/src/models/m_filter.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Maps Mangayomi domain models (`MPages`, `MManga`, `MChapter`, `MPageUrl`,
 /// `MFilterList`) to and from backend-neutral `source_runtime` contracts.

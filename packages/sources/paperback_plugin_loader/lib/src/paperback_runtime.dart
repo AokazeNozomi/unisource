@@ -10,7 +10,7 @@ import 'package:paperback_plugin_loader/src/host/network.dart';
 import 'package:paperback_plugin_loader/src/runtime/promise_bridge.dart';
 import 'package:paperback_plugin_loader/src/runtime/quickjs_runtime.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// The user agent `getDefaultUserAgent` reports. Fixed so captures replay
 /// byte-for-byte; a mobile Safari string, as the Paperback app is an iOS app.

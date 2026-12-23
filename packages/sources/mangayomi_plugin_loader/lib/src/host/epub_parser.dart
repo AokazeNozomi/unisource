@@ -46,12 +46,18 @@ abstract final class MangayomiEpubParser {
       if (!file.isFile) continue;
       final String normalized = p.posix.normalize(file.name.replaceAll(r'\', '/'));
       if (normalized.startsWith('..')) continue;
-      totalSize += file.size;
+      final int remaining = maxUncompressedBytes - totalSize;
+      if (file.size < 0 || file.size > remaining) {
+        throw FormatException('EPUB uncompressed content exceeds $maxUncompressedBytes bytes');
+      }
+      final bounded = _BoundedOutputStream(maxBytes: remaining, totalLimit: maxUncompressedBytes);
+      file.writeContent(bounded);
+      final Uint8List decompressed = bounded.toUint8List();
+      totalSize += decompressed.length;
       if (totalSize > maxUncompressedBytes) {
         throw FormatException('EPUB uncompressed content exceeds $maxUncompressedBytes bytes');
       }
-      final content = file.content as List<int>;
-      files[normalized] = Uint8List.fromList(content);
+      files[normalized] = decompressed;
     }
 
     final String? opfPath = _locateOpfPath(files);
@@ -136,4 +142,61 @@ abstract final class MangayomiEpubParser {
     }
     return null;
   }
+}
+
+/// Bounded [OutputMemoryStream] that aborts decompression immediately if
+/// actual inflated bytes exceed [maxBytes], defending against spoofed ZIP
+/// uncompressed-size headers.
+final class _BoundedOutputStream extends OutputMemoryStream {
+  _BoundedOutputStream({required this.maxBytes, required this.totalLimit})
+    : super(size: maxBytes < OutputMemoryStream.defaultBufferSize ? maxBytes : OutputMemoryStream.defaultBufferSize);
+
+  final int maxBytes;
+  final int totalLimit;
+
+  void _checkAdd(int count) {
+    if (count < 0 || length + count > maxBytes) {
+      throw FormatException('EPUB uncompressed content exceeds $totalLimit bytes');
+    }
+  }
+
+  @override
+  void reserve(int total) {
+    if (total > maxBytes) {
+      throw FormatException('EPUB uncompressed content exceeds $totalLimit bytes');
+    }
+    super.reserve(total);
+  }
+
+  @override
+  void writeByte(int value) {
+    _checkAdd(1);
+    super.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final int count = length ?? bytes.length;
+    _checkAdd(count);
+    super.writeBytes(bytes, length: count);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    _checkAdd(end - start);
+    super.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    const int chunkSize = 64 * 1024;
+    while (!stream.isEOS) {
+      final Uint8List chunk = stream.readBytes(chunkSize).toUint8List();
+      if (chunk.isEmpty) break;
+      _checkAdd(chunk.length);
+      super.writeBytes(chunk);
+    }
+  }
+
+  Uint8List toUint8List() => Uint8List.fromList(getBytes());
 }

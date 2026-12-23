@@ -1,0 +1,36 @@
+name: unisource_runner
+description: >-
+  Pure-Dart dart:io execution and supervision plumbing: worker protocol and
+  supervisor, artifact cache, reverse browser bridge, and conversion scopes.
+version: 0.1.0
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+resolution: workspace
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  windows:
+
+dependencies:
+  crypto: ^3.0.8
+  fixnum: ^1.1.1
+  meta: ^1.12.0
+  path: ^1.9.0
+  protobuf: ^3.1.0
+  unisource_api:
+    path: ../unisource_api
+
+dev_dependencies:
+  app_lints:
+    path: ../dev/app_lints
+  checks: ^0.3.0
+  test: ^1.24.0
+  unisource_test:
+    path: ../dev/unisource_test

@@ -6,9 +6,9 @@ import 'dart:io';
 
 import 'package:checks/checks.dart';
 import 'package:path/path.dart' as p;
-import 'package:source_runtime/source_runtime.dart';
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 void main() {
   late Directory temp;
@@ -159,6 +159,20 @@ void main() {
       TachiWorkerLocation.resolve(
         manifestPath: writeManifest(<String, Object?>{'format': 1, 'worker': 'tachi-jvm', 'handshakeDeadlineMs': -1}),
       ),
+    ).isA<SourceFailed<TachiWorkerLocation>>();
+    check(
+      TachiWorkerLocation.resolve(
+        manifestPath: writeManifest(<String, Object?>{
+          'format': 1,
+          'worker': 'tachi-jvm',
+          'mainClass': 42,
+          'handshakeDeadlineMs': 1000,
+        }),
+      ),
+    ).isA<SourceFailed<TachiWorkerLocation>>();
+    // Passing a directory as manifestPath returns a typed failure instead of throwing FileSystemException.
+    check(
+      TachiWorkerLocation.resolve(manifestPath: install.path),
     ).isA<SourceFailed<TachiWorkerLocation>>();
   });
 }

@@ -2,7 +2,7 @@
 library;
 
 import 'package:mangayomi_plugin_loader/src/provider.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// A [MangayomiTrustCheck] backed by a simple yes/no callback (for tests and
 /// capture tooling).

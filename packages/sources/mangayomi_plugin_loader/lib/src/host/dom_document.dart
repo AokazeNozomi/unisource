@@ -72,18 +72,42 @@ void ensureMangayomiPseudoSelectors() {
     final (int a, int b) = parseNth(args);
     return matchesNth(index, a, b);
   };
+  bool matchesSelf(Element element, pseudom.SelectorGroups parsed) {
+    Element? root;
+    for (final pseudom.SelectorGroup group in parsed.groups) {
+      if (group.selectors.isEmpty) continue;
+      if (group.selectors.length == 1) {
+        if (group.selectors.single.matches(element)) return true;
+      } else {
+        if (root == null) {
+          var cur = element;
+          while (cur.parent != null) {
+            cur = cur.parent!;
+          }
+          root = cur;
+        }
+        if (group.select(root).contains(element)) return true;
+      }
+    }
+    return false;
+  }
+
   pseudom.PseudoSelector.handlers['has'] = (Element element, String? args) {
-    if (args == null) return false;
-    final Element? parent = element.parent;
-    final bool matched = parent != null && pseudom.parse(args).selectFirst(parent) == element;
-    return matched || pseudom.parse(args).selectFirst(element) != null;
+    if (args == null || args.trim().isEmpty) return false;
+    return pseudom.parse(_rewriteNotPseudo(args)).selectFirst(element) != null;
   };
-  pseudom.PseudoSelector.handlers['not'] = (Element element, String? args) {
-    if (args == null) return false;
-    final Element? parent = element.parent;
-    final bool matched = parent != null && pseudom.parse(args).selectFirst(parent) != element;
-    return matched || pseudom.parse(args).selectFirst(element) == null;
-  };
+  bool notHandler(Element element, String? args) {
+    if (args == null || args.trim().isEmpty) return false;
+    return !matchesSelf(element, pseudom.parse(_rewriteNotPseudo(args)));
+  }
+
+  pseudom.PseudoSelector.handlers['not'] = notHandler;
+  // pseudom's ANTLR CSS grammar parses `:not(...)` via the `negation` rule
+  // rather than `functionalPseudo`, and its visitor never overrides
+  // `visitNegation`, merging the negated class/tag into the positive selector.
+  // Rewriting unquoted `:not(` to `:mangayominot(` routes it through
+  // `functionalPseudo` so `notHandler` actually runs.
+  pseudom.PseudoSelector.handlers['mangayominot'] = notHandler;
   pseudom.PseudoSelector.handlers['contains'] = (Element element, String? args) {
     return element.text.toLowerCase().contains((args ?? '').toLowerCase());
   };
@@ -304,11 +328,48 @@ List<String> queryXPathHtml(String html, String expression) {
   }
 }
 
+/// Rewrites unquoted `:not(` (case-insensitive) to `:mangayominot(` so
+/// `pseudom` dispatches it to our `PseudoSelector` handler instead of its
+/// broken `negation` AST visitor.
+String _rewriteNotPseudo(String selector) {
+  if (!selector.toLowerCase().contains(':not(')) return selector;
+  final out = StringBuffer();
+  String? quote;
+  var i = 0;
+  while (i < selector.length) {
+    final String ch = selector[i];
+    if (quote != null) {
+      out.write(ch);
+      if (ch == r'\' && i + 1 < selector.length) {
+        out.write(selector[++i]);
+      } else if (ch == quote) {
+        quote = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+      out.write(ch);
+      i++;
+      continue;
+    }
+    if (ch == ':' && i + 5 <= selector.length && selector.substring(i, i + 5).toLowerCase() == ':not(') {
+      out.write(':mangayominot(');
+      i += 5;
+      continue;
+    }
+    out.write(ch);
+    i++;
+  }
+  return out.toString();
+}
+
 List<Element> _selectElements(Node root, String selector) {
   final Element? target = root is Element ? root : (root is Document ? root.documentElement : null);
   if (target != null) {
     try {
-      return pseudom.parse(selector).select(target).toList();
+      return pseudom.parse(_rewriteNotPseudo(selector)).select(target).toList();
     } on Object {
       // Fall back to standard csslib querySelectorAll below.
     }
@@ -322,7 +383,7 @@ Element? _selectFirstElement(Node root, String selector) {
   final Element? target = root is Element ? root : (root is Document ? root.documentElement : null);
   if (target != null) {
     try {
-      return pseudom.parse(selector).selectFirst(target);
+      return pseudom.parse(_rewriteNotPseudo(selector)).selectFirst(target);
     } on Object {
       // Fall back to standard csslib querySelector below.
     }

@@ -51,33 +51,36 @@ class DebugWorkerHooks : AndroidWorkerRuntime.DebugHooks {
     }
 
     override fun blockBrowserNetwork(context: Context): String {
+        proxyStatus = null
         val proxy = refusingProxy
         // No DIRECT fallback: Chromium falls back to it when the proxy refuses a tunnel, which would
         // send the request to the network. removeImplicitRules() also routes loopback through the refuser.
         val config = ProxyConfig.Builder().addProxyRule("127.0.0.1:${proxy.localPort}").removeImplicitRules().build()
+        val status = java.util.concurrent.atomic.AtomicReference<String?>()
         val done = CountDownLatch(1)
         // ProxyController must be driven from the main looper of this process.
         // WebView must be initialized on the main thread; never on the Binder or worker thread.
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             try {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                    proxyStatus = "unavailable: WebView lacks PROXY_OVERRIDE"
+                    status.set("unavailable: WebView lacks PROXY_OVERRIDE")
                     done.countDown()
                     return@post
                 }
                 ProxyController.getInstance().setProxyOverride(config, Executor { it.run() }) { done.countDown() }
             } catch (t: Throwable) {
-                proxyStatus = "setProxyOverride failed: $t"
+                status.set("setProxyOverride failed: $t")
                 done.countDown()
             }
         }
         val applied = done.await(30, TimeUnit.SECONDS)
-        if (proxyStatus == null) proxyStatus = if (applied) "applied" else "not confirmed within 30 s"
+        val resolved = status.get() ?: if (applied) "applied" else "not confirmed within 30 s"
+        proxyStatus = resolved
         // Fail closed: without a confirmed override the process's WebViews would reach the network
         // (and resolve hosts through DNS), so the worker refuses to start in replay mode. U14 found
         // this on API 28's image WebView 69, which lacks PROXY_OVERRIDE.
-        check(proxyStatus == "applied") { "--offline-browser cannot block WebView network: $proxyStatus" }
-        return "loopback refusing proxy on 127.0.0.1:${proxy.localPort} ($proxyStatus)"
+        check(resolved == "applied") { "--offline-browser cannot block WebView network: $resolved" }
+        return "loopback refusing proxy on 127.0.0.1:${proxy.localPort} ($resolved)"
     }
 
     private fun copyCapture(context: Context, name: String): File {

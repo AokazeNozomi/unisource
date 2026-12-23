@@ -84,5 +84,25 @@ void main() {
         local.dispose();
       }
     });
+
+    test('disposing one Jsoup instance does not invalidate another instance handles', () {
+      final Document docA = jsoup.parse('<p id="keep">still-alive</p>', baseUri: 'https://a.example');
+      final other = Jsoup();
+      final Document docB = other.parse('<p>temporary</p>');
+      final Elements listB = docB.select('p');
+      check(listB.length).equals(1);
+
+      other.dispose();
+
+      // Instance A remains intact.
+      check(docA.selectFirst('#keep')?.text).equals('still-alive');
+      check(docA.html).contains('still-alive');
+      check(docA.outerHtml).contains('still-alive');
+
+      // Freed Elements clamp length to 0 and do not crash baseUri.
+      check(listB.length).equals(0);
+      check(listB.isEmpty).isTrue();
+      check(listB.baseUri).equals('');
+    });
   });
 }

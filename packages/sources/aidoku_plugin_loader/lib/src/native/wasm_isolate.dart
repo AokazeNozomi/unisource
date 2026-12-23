@@ -128,6 +128,7 @@ Future<void> wasmIsolateMain(WasmIsolateInit init) async {
       if (cmd is WasmShutdownCmd) break;
       sendWasmErrorReply(cmd!, 'WASM runner failed to initialize: $e');
     }
+    jsoup?.dispose();
     store.dispose();
     cmdPort.close();
     return;
@@ -161,6 +162,7 @@ Future<void> wasmIsolateMain(WasmIsolateInit init) async {
     }
   }
 
+  runner.dispose();
   jsoup?.dispose();
   store.dispose();
   cmdPort.close();

@@ -16,7 +16,7 @@
 /// - `package:unisource/io.dart`
 library;
 
-export 'package:source_runtime/source_contracts.dart';
+export 'package:unisource_api/unisource_api.dart';
 
 export 'src/loaders/bytes_artifact.dart';
 export 'src/loaders/native_loaders_stub.dart' if (dart.library.io) 'src/loaders/native_loaders_io.dart';

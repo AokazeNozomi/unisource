@@ -31,7 +31,10 @@ class Elements extends Iterable<Element> {
   int get handle => _handle;
 
   @override
-  int get length => _parser.size(_handle);
+  int get length {
+    final int size = _parser.size(_handle);
+    return size < 0 ? 0 : size;
+  }
 
   /// Access element at [index]. Throws [RangeError] if out of bounds.
   Element operator [](int index) {

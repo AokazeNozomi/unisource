@@ -27,7 +27,8 @@ Future<List<MVideo>> extractYourUpload(
     final String baseName = name != null && name.isNotEmpty ? name : 'YourUpload';
     final label = prefix.isEmpty ? baseName : '$prefix - $baseName';
     return <MVideo>[MVideo(baseUrl, label, baseUrl, headers: reqHeaders)];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

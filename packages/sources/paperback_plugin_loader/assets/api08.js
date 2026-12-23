@@ -76,7 +76,9 @@
     if (typeof data === 'object') {
       const ct = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
       if (ct && String(headers[ct]).includes('application/x-www-form-urlencoded')) {
-        return Object.keys(data).map((k) => k + '=' + data[k]).join('&');
+        return Object.keys(data)
+          .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(data[k] ?? ''))
+          .join('&');
       }
       if (!ct) headers['content-type'] = 'application/json';
       return JSON.stringify(data);

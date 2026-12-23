@@ -132,4 +132,16 @@ class SecurityHardeningTest {
             guard.close()
         }
     }
+
+    @Test
+    fun `isLoopbackLiteral rejects hostnames starting with 127 dot and invalid IPv4`() {
+        assertTrue(ReplayEgressGuard.isLoopbackLiteral("127.0.0.1"))
+        assertTrue(ReplayEgressGuard.isLoopbackLiteral("127.255.255.254"))
+        assertTrue(ReplayEgressGuard.isLoopbackLiteral("localhost"))
+        assertTrue(ReplayEgressGuard.isLoopbackLiteral("[::1]"))
+        assertEquals(false, ReplayEgressGuard.isLoopbackLiteral("127.evil.com"))
+        assertEquals(false, ReplayEgressGuard.isLoopbackLiteral("127.0.0.1.evil.com"))
+        assertEquals(false, ReplayEgressGuard.isLoopbackLiteral("127.0.0.256"))
+        assertEquals(false, ReplayEgressGuard.isLoopbackLiteral("127.0.0.01"))
+    }
 }

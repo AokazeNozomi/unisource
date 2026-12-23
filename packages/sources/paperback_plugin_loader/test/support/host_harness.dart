@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Generous test limits; resource-limit behaviour has its own tests.
 PaperbackRuntimeLimits testLimits({Duration deadline = const Duration(seconds: 60)}) => PaperbackRuntimeLimits(

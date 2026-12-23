@@ -36,7 +36,8 @@ Future<List<MVideo>> extractStreamTape(MangayomiExtractorContext ctx, String url
     if (!videoUrl.startsWith('http')) return const <MVideo>[];
     final String label = quality != null && quality.isNotEmpty ? quality : 'StreamTape';
     return <MVideo>[MVideo(videoUrl, label, videoUrl)];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

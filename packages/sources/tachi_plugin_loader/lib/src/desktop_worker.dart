@@ -3,10 +3,8 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
-import 'package:source_runtime/source_runtime.dart';
-import 'package:tachi_plugin_loader/src/artifact_store.dart';
-import 'package:tachi_plugin_loader/src/catalog.dart';
 import 'package:tachi_plugin_loader/src/tachi_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Main class of the desktop Tachi worker (`tools/tachi-source-runner`).
 const String tachiWorkerMainClass = 'unisource.tachi.MainKt';
@@ -240,6 +238,10 @@ final class _Manifest {
     final Object? json;
     try {
       json = jsonDecode(file.readAsStringSync());
+    } on FileSystemException catch (e) {
+      return SourceFailed<_Manifest>(
+        RuntimeUnavailableFailure('Could not read Tachi runtime manifest $path: ${e.message}'),
+      );
     } on FormatException catch (e) {
       return SourceFailed<_Manifest>(
         RuntimeUnavailableFailure('Tachi runtime manifest $path is not JSON: ${e.message}'),
@@ -256,6 +258,14 @@ final class _Manifest {
     }
     final Map<String, Object?> fields = json;
     final String base = p.dirname(p.absolute(path));
+    for (final key in const <String>['java', 'classpath', 'mainClass']) {
+      final Object? value = fields[key];
+      if (value != null && (value is! String || value.isEmpty)) {
+        return SourceFailed<_Manifest>(
+          RuntimeUnavailableFailure('Tachi runtime manifest $path: $key must be a non-empty string'),
+        );
+      }
+    }
     String? resolved(String key) => switch (fields[key]) {
       final String value => p.normalize(p.join(base, value)),
       _ => null,

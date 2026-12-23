@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// A [BrowserPort] test double that "runs" injected scripts by answering
 /// from [respond], the way a page would: the injected function's result is

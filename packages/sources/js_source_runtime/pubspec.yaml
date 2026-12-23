@@ -17,13 +17,15 @@ dependencies:
   meta: ^1.12.0
   quickjs:
     path: ../../engines/quickjs
-  source_runtime:
-    path: ../source_runtime
+  unisource_api:
+    path: ../../unisource_api
+  unisource_runner:
+    path: ../../unisource_runner
 
 dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
   checks: ^0.3.0
-  source_runtime_testing:
-    path: ../../dev/source_runtime_testing
+  unisource_test:
+    path: ../../dev/unisource_test
   test: ^1.24.0

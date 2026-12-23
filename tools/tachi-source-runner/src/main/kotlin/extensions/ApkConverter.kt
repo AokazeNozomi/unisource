@@ -62,6 +62,7 @@ object ApkConverter {
                 if (entry.isDirectory || name.matches(Regex("classes\\d*\\.dex")) || ArtifactVerifier.isSignatureFile(name)) continue
                 if (name.startsWith("META-INF/") && (name.endsWith(".version") || name.endsWith(".kotlin_module"))) {
                     // Build metadata, not needed at runtime.
+                    continue
                 }
                 if (entries.containsKey(name)) throw ArtifactException("${apk.name}: resource $name collides with a converted class")
                 entries[name] = zip.getInputStream(entry).use { it.readBytes() }

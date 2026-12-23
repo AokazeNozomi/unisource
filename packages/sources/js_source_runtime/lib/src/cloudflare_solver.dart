@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Default wait for an automatic Cloudflare JS challenge to clear before
 /// showing the page for visible user interaction.
@@ -59,8 +59,15 @@ final class CloudflareChallengeSolver {
     String? bodySnippet,
   }) {
     if (statusCode != 403 && statusCode != 503 && statusCode != 429) return false;
-    final String server = (headers['server'] ?? '').toLowerCase();
-    final String cfMitigated = (headers['cf-mitigated'] ?? '').toLowerCase();
+    String lookupHeader(String lowerName) {
+      for (final MapEntry<String, String> entry in headers.entries) {
+        if (entry.key.toLowerCase() == lowerName) return entry.value;
+      }
+      return '';
+    }
+
+    final String server = lookupHeader('server').toLowerCase();
+    final String cfMitigated = lookupHeader('cf-mitigated').toLowerCase();
     if (cfMitigated == 'challenge') return true;
     final String body = bodySnippet ?? '';
     if (server.contains('cloudflare') &&
@@ -183,15 +190,24 @@ SourceFailure sourceFailureForBrowserOutcome(BrowserOutcome<Object?> outcome) =>
   BrowserCompleted<Object?>() => throw StateError('unexpected completed outcome'),
 };
 
-/// Decodes a JSON value returned by [BrowserSession.evaluate], unwrapping one
-/// layer of JSON-encoded string when the platform WebView double-encodes it.
+/// Decodes a JSON value returned by [BrowserSession.evaluate], unwrapping at
+/// most one layer of JSON-encoded string when the platform WebView
+/// double-encodes it while preserving plain JSON strings.
 Object? tryDecodeBrowserJson(String text) {
+  final Object? first;
   try {
-    final Object? v = jsonDecode(text);
-    return v is String ? tryDecodeBrowserJson(v) : v;
+    first = jsonDecode(text);
   } on FormatException {
     return null;
   }
+  if (first is String) {
+    try {
+      return jsonDecode(first);
+    } on FormatException {
+      return first;
+    }
+  }
+  return first;
 }
 
 final class _PageState {

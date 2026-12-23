@@ -133,6 +133,10 @@ final class WasmCallContext {
       freeResult(ptr, afterError: true);
       throw FormatException(message);
     }
+    if (totalLen < 8) {
+      freeResult(ptr, afterError: true);
+      throw FormatException('Invalid WASM result buffer length: $totalLen');
+    }
     final int payloadLen = totalLen - 8;
     final Uint8List data = runner.readMemory(ptr + 8, payloadLen);
     freeResult(ptr);

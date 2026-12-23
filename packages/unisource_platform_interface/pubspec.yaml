@@ -1,0 +1,50 @@
+name: unisource_platform_interface
+description: >-
+  Federated platform interface for unisource_flutter: defines UnisourcePlatform
+  for overridable per-platform implementations, SourceRuntimeHost, host
+  configuration, and shared mobile WebView helpers.
+version: 0.1.0
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0 <4.0.0"
+resolution: workspace
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_inappwebview: ^6.2.0-beta.3
+  http: ^1.4.0
+  js_source_runtime:
+    path: ../sources/js_source_runtime
+  mangayomi_plugin_loader:
+    path: ../sources/mangayomi_plugin_loader
+  meta: ^1.12.0
+  paperback_plugin_loader:
+    path: ../sources/paperback_plugin_loader
+  path: ^1.9.0
+  plugin_platform_interface: ^2.1.8
+  tachi_plugin_loader:
+    path: ../sources/tachi_plugin_loader
+  unisource_api:
+    path: ../unisource_api
+  unisource_runner:
+    path: ../unisource_runner
+
+dev_dependencies:
+  app_lints:
+    path: ../dev/app_lints
+  checks: ^0.3.0
+  flutter_test:
+    sdk: flutter

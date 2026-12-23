@@ -30,6 +30,7 @@ import 'package:wasm_runner/wasm_runner.dart';
 /// POSIX/Win32 semaphore while the main isolate performs the async operation.
 final class AidokuPlugin extends AidokuPluginBase {
   AidokuPlugin._({
+    required this._isolate,
     required this._wasmCmdPort,
     required this._asyncPort,
     required this._semaphore,
@@ -39,12 +40,20 @@ final class AidokuPlugin extends AidokuPluginBase {
     required super.filterDefinitions,
     required this._httpClient,
     required this._exit,
+    this._onLog,
   });
 
+  final Isolate _isolate;
   final SendPort _wasmCmdPort;
   final ReceivePort _asyncPort;
   final WasmSemaphore _semaphore;
   final WasmSharedState _sharedState;
+  final void Function(String line)? _onLog;
+  bool _disposed = false;
+
+  static const int _maxHttpResponseBytes = 32 * 1024 * 1024;
+  static const Duration _disposeShutdownTimeout = Duration(seconds: 5);
+  static const Duration _disposeKillGrace = Duration(milliseconds: 500);
 
   RateLimiter? _rateLimiter;
 
@@ -72,6 +81,7 @@ final class AidokuPlugin extends AidokuPluginBase {
     Uint8List aixBytes, {
     Map<String, dynamic>? defaults,
     http.Client? httpClient,
+    void Function(String line)? onLog,
   }) async {
     final AixBundle bundle = AixParser.parse(aixBytes);
     final String sourceId = bundle.sourceInfo.id;
@@ -88,29 +98,45 @@ final class AidokuPlugin extends AidokuPluginBase {
     // One port for both notifications keeps them ordered: an uncaught error
     // is delivered before the exit that it causes.
     final exit = _IsolateExit();
-    await Isolate.spawn(
-      wasmIsolateMain,
-      WasmIsolateInit(
-        handshakePort: handshakePort.sendPort,
-        asyncPort: asyncPort.sendPort,
-        wasmBytes: bundle.wasmBytes,
-        semaphoreAddress: semaphore.address,
-        resultSlotAddress: sharedState.resultSlotAddress,
-        statusSlotAddress: sharedState.statusSlotAddress,
-        bufferPtrSlotAddress: sharedState.bufferPtrSlotAddress,
-        bufferLenSlotAddress: sharedState.bufferLenSlotAddress,
-        headersPtrSlotAddress: sharedState.headersPtrSlotAddress,
-        headersLenSlotAddress: sharedState.headersLenSlotAddress,
-        sourceId: sourceId,
-        initialDefaults: initialDefaults,
-      ),
-      onExit: exit.port.sendPort,
-      onError: exit.port.sendPort,
-    );
+    Isolate? isolate;
+    final SendPort wasmCmdPort;
+    try {
+      isolate = await Isolate.spawn(
+        wasmIsolateMain,
+        WasmIsolateInit(
+          handshakePort: handshakePort.sendPort,
+          asyncPort: asyncPort.sendPort,
+          wasmBytes: bundle.wasmBytes,
+          semaphoreAddress: semaphore.address,
+          resultSlotAddress: sharedState.resultSlotAddress,
+          statusSlotAddress: sharedState.statusSlotAddress,
+          bufferPtrSlotAddress: sharedState.bufferPtrSlotAddress,
+          bufferLenSlotAddress: sharedState.bufferLenSlotAddress,
+          headersPtrSlotAddress: sharedState.headersPtrSlotAddress,
+          headersLenSlotAddress: sharedState.headersLenSlotAddress,
+          sourceId: sourceId,
+          initialDefaults: initialDefaults,
+        ),
+        onExit: exit.port.sendPort,
+        onError: exit.port.sendPort,
+      );
 
-    final wasmCmdPort = await exit.race(handshakePort, 'start') as SendPort;
+      wasmCmdPort = await exit.race(handshakePort, 'start') as SendPort;
+    } on Object {
+      if (isolate != null) {
+        isolate.kill(priority: Isolate.immediate);
+        await exit.exited.timeout(_disposeKillGrace, onTimeout: () {});
+      }
+      handshakePort.close();
+      asyncPort.close();
+      exit.close();
+      semaphore.dispose();
+      sharedState.dispose();
+      rethrow;
+    }
 
     final plugin = AidokuPlugin._(
+      isolate: isolate,
       wasmCmdPort: wasmCmdPort,
       asyncPort: asyncPort,
       semaphore: semaphore,
@@ -120,6 +146,7 @@ final class AidokuPlugin extends AidokuPluginBase {
       filterDefinitions: bundle.filters ?? const <FilterInfo>[],
       httpClient: httpClient ?? _sharedHttpClient,
       exit: exit,
+      onLog: onLog,
     );
 
     asyncPort.listen((Object? msg) async {
@@ -128,13 +155,15 @@ final class AidokuPlugin extends AidokuPluginBase {
           await plugin._handleHttpMsg(msg);
         } else if (msg is WasmSleepMsg) {
           try {
-            await Future<void>.delayed(Duration(seconds: msg.seconds));
+            if (!plugin._disposed && msg.seconds > 0) {
+              await Future<void>.delayed(Duration(seconds: msg.seconds));
+            }
           } finally {
             WasmSemaphore.fromAddress(msg.semaphoreAddress).signal();
           }
         } else if (msg is WasmLogMsg) {
-          // ignore: avoid_print
-          print('[wasm] ${msg.message}\n${msg.stackTrace}');
+          final line = msg.stackTrace.isEmpty ? '[wasm] ${msg.message}' : '[wasm] ${msg.message}\n${msg.stackTrace}';
+          plugin._onLog?.call(line);
         } else if (msg is WasmRateLimitMsg) {
           plugin._rateLimiter = RateLimiter(
             RateLimitConfig(permits: msg.permits, periodMs: msg.periodMs),
@@ -144,8 +173,7 @@ final class AidokuPlugin extends AidokuPluginBase {
           if (decoded != null) plugin.emitPartialResult(decoded);
         }
       } on Object catch (e, st) {
-        // ignore: avoid_print
-        print('[wasm/async] unhandled error: $e\n$st');
+        plugin._onLog?.call('[wasm/async] unhandled error: $e\n$st');
       }
     });
 
@@ -154,18 +182,27 @@ final class AidokuPlugin extends AidokuPluginBase {
 
   Future<void> _handleHttpMsg(WasmHttpMsg msg) async {
     try {
-      final Uri uri = Uri.parse(msg.url);
-      if (!uri.hasScheme || !uri.hasAuthority) {
-        // ignore: avoid_print
-        print('[wasm/net] error: relative URL from plugin: ${msg.url}');
+      if (_disposed) {
         _sharedState.writeError();
         return;
       }
-      final String methodStr = msg.method < _httpMethodNames.length ? _httpMethodNames[msg.method] : 'GET';
-      final int timeoutSeconds = msg.timeout.isFinite ? msg.timeout.toInt() : 30;
+      final Uri? uri = Uri.tryParse(msg.url);
+      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || !uri.hasAuthority || uri.host.isEmpty) {
+        _sharedState.writeError();
+        return;
+      }
+      final String methodStr = msg.method >= 0 && msg.method < _httpMethodNames.length
+          ? _httpMethodNames[msg.method]
+          : 'GET';
+      final int timeoutSeconds = (msg.timeout.isFinite && msg.timeout > 0) ? msg.timeout.toInt().clamp(1, 300) : 30;
+      final attemptTimeout = Duration(seconds: timeoutSeconds);
 
       const maxRetries = 3;
       for (var attempt = 0; attempt <= maxRetries; attempt++) {
+        if (_disposed) {
+          _sharedState.writeError();
+          return;
+        }
         // Enforce rate limiting before every attempt (first and retries).
         final RateLimiter? limiter = _rateLimiter;
         if (limiter != null) {
@@ -173,11 +210,13 @@ final class AidokuPlugin extends AidokuPluginBase {
           if (wait > Duration.zero) {
             await Future<void>.delayed(wait);
           }
+          if (_disposed) {
+            _sharedState.writeError();
+            return;
+          }
           limiter.recordRequest();
         }
 
-        // ignore: avoid_print
-        print('[wasm/net] $methodStr ${msg.url}');
         final request = http.Request(methodStr, uri);
         request.headers.addAll(msg.headers);
         // Aidoku's own host adds its WebView user agent when the source sets
@@ -189,17 +228,17 @@ final class AidokuPlugin extends AidokuPluginBase {
         if (msg.body != null) {
           request.bodyBytes = Uint8List.fromList(msg.body!);
         }
-        final http.StreamedResponse response = await _httpClient
-            .send(request)
-            .timeout(Duration(seconds: timeoutSeconds));
-        final Uint8List body = await response.stream.toBytes();
-        // ignore: avoid_print
-        print('[wasm/net] ${response.statusCode} ${body.length}b');
+        final elapsed = Stopwatch()..start();
+        final http.StreamedResponse response = await _httpClient.send(request).timeout(attemptTimeout);
+        final Duration remaining = attemptTimeout - elapsed.elapsed;
+        final Uint8List body = await _readBoundedResponseBody(
+          response,
+          maxBytes: _maxHttpResponseBytes,
+          timeout: remaining <= Duration.zero ? Duration.zero : remaining,
+        );
 
         if (response.statusCode == 429 && attempt < maxRetries) {
           final int delayMs = _retryDelayMs(response.headers['retry-after'], attempt);
-          // ignore: avoid_print
-          print('[wasm/net] 429, retrying in ${delayMs}ms');
           await Future<void>.delayed(Duration(milliseconds: delayMs));
           continue;
         }
@@ -212,13 +251,78 @@ final class AidokuPlugin extends AidokuPluginBase {
         _sharedState.writeResponse(statusCode: response.statusCode, body: body, headers: respHeaders);
         return;
       }
-    } on Object catch (e) {
-      // ignore: avoid_print
-      print('[wasm/net] error: $e');
+    } on Object {
       _sharedState.writeError();
     } finally {
-      WasmSemaphore.fromAddress(msg.semaphoreAddress).signal();
+      if (!_semaphore.isDisposed) {
+        WasmSemaphore.fromAddress(msg.semaphoreAddress).signal();
+      }
     }
+  }
+
+  static Future<Uint8List> _readBoundedResponseBody(
+    http.StreamedResponse response, {
+    required int maxBytes,
+    required Duration timeout,
+  }) async {
+    Future<void> cancelStream() async {
+      try {
+        await response.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel();
+      } on Object {
+        // Best-effort stream cleanup.
+      }
+    }
+
+    final int? declared = response.contentLength;
+    if (declared != null && declared > maxBytes) {
+      await cancelStream();
+      throw FormatException('HTTP response exceeds $maxBytes bytes');
+    }
+    if (timeout <= Duration.zero) {
+      await cancelStream();
+      throw TimeoutException('HTTP response timed out');
+    }
+    final builder = BytesBuilder(copy: false);
+    final done = Completer<Uint8List>();
+    late final StreamSubscription<List<int>> sub;
+    var finished = false;
+    late final Timer timer;
+
+    void fail(Object error, [StackTrace? stackTrace]) {
+      if (finished) return;
+      finished = true;
+      timer.cancel();
+      unawaited(sub.cancel());
+      if (!done.isCompleted) done.completeError(error, stackTrace);
+    }
+
+    sub = response.stream.listen(
+      (List<int> chunk) {
+        if (finished) return;
+        if (builder.length + chunk.length > maxBytes) {
+          fail(FormatException('HTTP response exceeds $maxBytes bytes'));
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object e, StackTrace st) {
+        if (finished) return;
+        finished = true;
+        timer.cancel();
+        if (!done.isCompleted) done.completeError(e, st);
+      },
+      onDone: () {
+        if (finished) return;
+        finished = true;
+        timer.cancel();
+        if (!done.isCompleted) done.complete(builder.takeBytes());
+      },
+      cancelOnError: true,
+    );
+    timer = Timer(timeout, () {
+      fail(TimeoutException('HTTP response body timed out after $timeout', timeout));
+    });
+    return done.future;
   }
 
   // ---------------------------------------------------------------------------
@@ -403,16 +507,42 @@ final class AidokuPlugin extends AidokuPluginBase {
     return data == null ? null : decodeStringResult(data);
   }
 
-  /// Shut down the WASM background isolate and free native resources.
+  /// Shut down the WASM background isolate and free native resources once the
+  /// isolate exits (or after a bounded fallback). Idempotent.
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     _wasmCmdPort.send(const WasmShutdownCmd());
-    // Stop watching: later calls fail at once, and the open port no longer
-    // keeps this isolate alive if the WASM isolate is slow to exit.
-    _exit.close();
-    _asyncPort.close();
-    _semaphore.dispose();
-    _sharedState.dispose();
+    // Fail in-flight and subsequent calls immediately without closing the exit
+    // listener yet, so we only free native memory once the isolate has stopped.
+    _exit.failPendingCalls();
     closePartialResults();
+
+    var cleaned = false;
+    void cleanupNative() {
+      if (cleaned) return;
+      cleaned = true;
+      _exit.close();
+      _asyncPort.close();
+      _semaphore.dispose();
+      _sharedState.dispose();
+    }
+
+    if (_exit.isExited) {
+      cleanupNative();
+      return;
+    }
+
+    final timer = Timer(_disposeShutdownTimeout, () {
+      _isolate.kill(priority: Isolate.immediate);
+      unawaited(_exit.exited.timeout(_disposeKillGrace, onTimeout: () {}).whenComplete(cleanupNative));
+    });
+    unawaited(
+      _exit.exited.whenComplete(() {
+        timer.cancel();
+        cleanupNative();
+      }),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -448,19 +578,30 @@ final class _IsolateExit {
     };
   }
 
-  /// Treats the isolate as gone from now on.
+  /// Fails pending and future [race] calls immediately while keeping [port]
+  /// open until the isolate actually reports `onExit`.
+  void failPendingCalls() {
+    if (!_callsFailed.isCompleted) _callsFailed.complete();
+  }
+
+  /// Treats the isolate as gone from now on and closes the exit port.
   void close() {
     port.close();
+    if (!_callsFailed.isCompleted) _callsFailed.complete();
     if (!_exited.isCompleted) _exited.complete();
   }
 
   final RawReceivePort port = RawReceivePort();
+  final Completer<void> _callsFailed = Completer<void>();
   final Completer<void> _exited = Completer<void>();
   String? _error;
 
+  bool get isExited => _exited.isCompleted;
+  Future<void> get exited => _exited.future;
+
   /// Waits for the first message on [reply], or fails with
-  /// [AidokuIsolateExitedException] once the isolate has exited. Closes
-  /// [reply] either way.
+  /// [AidokuIsolateExitedException] once the isolate has exited or disposal
+  /// begins. Closes [reply] either way.
   ///
   /// Returns `dynamic`, like `ReceivePort.first`, so call sites keep their
   /// existing reply casts.
@@ -471,7 +612,7 @@ final class _IsolateExit {
     try {
       return await Future.any(<Future<dynamic>>[
         first,
-        _exited.future.then<dynamic>(
+        _callsFailed.future.then<dynamic>(
           (_) => throw AidokuIsolateExitedException(operation, error: _error),
         ),
       ]);

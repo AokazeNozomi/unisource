@@ -419,6 +419,17 @@ external ffi.Pointer<QjsdValue> qjsd_throw_error(
   ffi.Pointer<ffi.Char> message,
 );
 
+@ffi.Native<ffi.Pointer<QjsdValue> Function(ffi.Pointer<JSContext>, ffi.Pointer<ffi.Char>)>()
+external ffi.Pointer<QjsdValue> qjsd_throw_uncatchable_error(
+  ffi.Pointer<JSContext> ctx,
+  ffi.Pointer<ffi.Char> message,
+);
+
+@ffi.Native<ffi.Pointer<QjsdValue> Function(ffi.Pointer<JSContext>)>()
+external ffi.Pointer<QjsdValue> qjsd_throw_out_of_memory(
+  ffi.Pointer<JSContext> ctx,
+);
+
 final class JSRuntime extends ffi.Opaque {}
 
 final class JSContext extends ffi.Opaque {}

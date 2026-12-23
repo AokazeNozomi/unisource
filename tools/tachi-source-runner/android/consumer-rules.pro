@@ -34,6 +34,7 @@
 # The host's worker platform is reached reflectively (debug hooks) and from
 # the service; keep it whole so stack-based package resolution sees real names.
 -keep class unisource.tachi.** { *; }
+-keep class com.android.apksig.internal.apk.AndroidBinXmlParser** { *; }
 
 # Extensions and kotlinx.serialization read generic signatures, annotations
 # and Kotlin metadata reflectively.

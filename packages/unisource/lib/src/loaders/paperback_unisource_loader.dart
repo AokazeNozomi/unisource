@@ -3,8 +3,9 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Unified [UnisourceLoader] for Paperback 0.8 and 0.9 QuickJS repositories.
 final class PaperbackUnisourceLoader extends UnisourceLoader {
@@ -51,7 +52,14 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
     final entries = <UnisourceCatalogEntry>[];
     for (final url in repositoryUrls) {
       if (cancel?.isCancelled ?? false) break;
-      final SourceOutcome<PaperbackCatalog> catalog = await _rawProvider.fetchCatalog(Uri.parse(url));
+      final Uri uri;
+      try {
+        uri = Uri.parse(url);
+      } on FormatException catch (e) {
+        onWarning?.call('Invalid Paperback repository URL "$url": $e');
+        continue;
+      }
+      final SourceOutcome<PaperbackCatalog> catalog = await _rawProvider.fetchCatalog(uri, cancel: cancel);
       switch (catalog) {
         case SourceFailed<PaperbackCatalog>(:final SourceFailure failure):
           onWarning?.call('Failed to fetch Paperback repository $url: ${failure.message}');
@@ -99,7 +107,12 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
   Future<SourceOutcome<Uint8List>> downloadArtifact(
     UnisourceCatalogEntry entry, {
     CancellationToken? cancel,
-  }) => _rawProvider.downloadBundle(_fromCatalogEntry(entry));
+  }) async {
+    if (cancel?.isCancelled ?? false) {
+      return SourceFailed<Uint8List>(CancelledFailure(cancel!.reason ?? 'cancelled'));
+    }
+    return _rawProvider.downloadBundle(_fromCatalogEntry(entry));
+  }
 
   @override
   Future<SourceOutcome<List<UnisourceSession>>> openArtifact(
@@ -122,17 +135,16 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
         lease.release();
         return SourceFailed<List<UnisourceSession>>(failure);
       case SourceSuccess<SourcePackage>(value: final SourcePackage package):
-        Future<void>? closing;
-        Future<void> closeAll() => closing ??= () async {
+        final closer = PackageSessionCloser(package.sessions.length, () async {
           await package.close();
           lease.release();
-        }();
+        });
         return SourceSuccess<List<UnisourceSession>>(<UnisourceSession>[
           for (final SourceSession session in package.sessions)
             SourceSessionAdapter(
               session,
               language: entry.languages.isEmpty ? null : entry.languages.first,
-              onClose: closeAll,
+              onClose: closer.sessionClose(),
             ),
         ]);
     }

@@ -10,8 +10,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
 import 'package:mangayomi_plugin_loader/testing.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 void main() {
   group('MangayomiCatalog & admission', () {

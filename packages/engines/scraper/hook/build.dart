@@ -34,6 +34,18 @@ void main(List<String> args) async {
       throw StateError('Rust crate not found at ${cargoDirFs.path}');
     }
 
+    final List<File> sourceFiles = _collectRustSources(cargoDirFs);
+    for (final file in sourceFiles) {
+      output.dependencies.add(file.uri);
+    }
+    final buildHookFile = File.fromUri(input.packageRoot.resolve('hook/build.dart'));
+    if (buildHookFile.existsSync()) {
+      output.dependencies.add(buildHookFile.uri);
+      sourceFiles.add(buildHookFile);
+    }
+
+    final DateTime latestSourceMod = _latestModified(sourceFiles);
+
     // Ensure cargo is available.
     final String cargoExe = await _ensureCargo(input.outputDirectoryShared);
 
@@ -46,6 +58,8 @@ void main(List<String> args) async {
       libName: libName,
       cacheDir: input.outputDirectoryShared,
       targetOS: codeConfig.targetOS,
+      androidApiLevel: codeConfig.targetOS == OS.android ? codeConfig.android.targetNdkApi : null,
+      latestSourceMod: latestSourceMod,
     );
 
     output.assets.code.add(
@@ -57,6 +71,36 @@ void main(List<String> args) async {
       ),
     );
   });
+}
+
+List<File> _collectRustSources(Directory cargoDir) {
+  final files = <File>[];
+  for (final name in const <String>['Cargo.toml', 'Cargo.lock', 'build.rs', 'cbindgen.toml']) {
+    final file = File('${cargoDir.path}${Platform.pathSeparator}$name');
+    if (file.existsSync()) {
+      files.add(file);
+    }
+  }
+  final srcDir = Directory('${cargoDir.path}${Platform.pathSeparator}src');
+  if (srcDir.existsSync()) {
+    for (final FileSystemEntity entity in srcDir.listSync(recursive: true)) {
+      if (entity is File) {
+        files.add(entity);
+      }
+    }
+  }
+  return files;
+}
+
+DateTime _latestModified(List<File> files) {
+  var latest = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+  for (final file in files) {
+    final DateTime modified = file.lastModifiedSync();
+    if (modified.isAfter(latest)) {
+      latest = modified;
+    }
+  }
+  return latest;
 }
 
 String _rustTarget(OS os, Architecture arch) {
@@ -162,13 +206,15 @@ Future<Uri> _cargoBuild({
   required String libName,
   required Uri cacheDir,
   required OS targetOS,
+  required int? androidApiLevel,
+  required DateTime latestSourceMod,
 }) async {
-  // Check if already built and cached.
+  // Check if already built and newer than all tracked Rust sources.
   final buildCacheDir = Directory.fromUri(
     cacheDir.resolve('scraper-$target/'),
   );
   final cachedLib = File('${buildCacheDir.path}${Platform.pathSeparator}$libName');
-  if (cachedLib.existsSync()) {
+  if (cachedLib.existsSync() && !latestSourceMod.isAfter(cachedLib.lastModifiedSync())) {
     return cachedLib.uri;
   }
 
@@ -181,14 +227,14 @@ Future<Uri> _cargoBuild({
   // For Android targets, set up NDK linker and ensure the Rust target is
   // installed (CI runners typically only have the host target).
   if (targetOS == OS.android) {
-    _setupAndroidNdk(env, target);
+    _setupAndroidNdk(env, target, androidApiLevel ?? 21);
     await _ensureRustTarget(cargoExe, target);
   }
 
   final String targetDir =
       env['CARGO_TARGET_DIR'] ??
       (Platform.isWindows
-          ? '${Directory.systemTemp.path}${Platform.pathSeparator}unisource_scraper_target'
+          ? Directory.fromUri(cacheDir.resolve('scraper-target/')).path
           : '${cargoDir.path}${Platform.pathSeparator}target');
 
   final ProcessResult result = await Process.run(
@@ -244,7 +290,7 @@ Future<void> _ensureRustTarget(String cargoExe, String target) async {
   print('scraper: ensured Rust target $target is installed');
 }
 
-void _setupAndroidNdk(Map<String, String> env, String target) {
+void _setupAndroidNdk(Map<String, String> env, String target, int apiLevel) {
   // Discover NDK from explicit env vars or by scanning the Android SDK.
   final String? ndkHome = env['ANDROID_NDK_HOME'] ?? env['ANDROID_NDK_ROOT'] ?? _findNdkInSdk(env);
   if (ndkHome == null || ndkHome.isEmpty) {
@@ -269,7 +315,7 @@ void _setupAndroidNdk(Map<String, String> env, String target) {
     _ => throw UnsupportedError('Unknown Android target: $target'),
   };
 
-  const api = '21';
+  final api = apiLevel.toString();
   final clang = '$ndkHome/toolchains/llvm/prebuilt/$host/bin/$ndkTriple$api-clang${Platform.isWindows ? '.cmd' : ''}';
 
   // CARGO_TARGET_<TRIPLE>_LINKER env var (triple in UPPER_SNAKE_CASE).

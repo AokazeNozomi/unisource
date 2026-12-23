@@ -1,0 +1,54 @@
+name: unisource_desktop
+description: >-
+  Flutter federated desktop (Windows, macOS, Linux) implementation of
+  unisource_flutter, wrapping pure-Dart unisource_webview and desktop source
+  runtimes.
+version: 0.1.0
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0 <4.0.0"
+resolution: workspace
+
+platforms:
+  linux:
+  macos:
+  windows:
+
+dependencies:
+  aidoku_plugin_loader:
+    path: ../../sources/aidoku_plugin_loader
+  flutter:
+    sdk: flutter
+  path: ^1.9.0
+  tachi_plugin_loader:
+    path: ../../sources/tachi_plugin_loader
+  unisource_api:
+    path: ../../unisource_api
+  unisource_platform_interface:
+    path: ../../unisource_platform_interface
+  unisource_runner:
+    path: ../../unisource_runner
+  unisource_webview:
+    path: ../../unisource_webview
+
+dev_dependencies:
+  app_lints:
+    path: ../../dev/app_lints
+  checks: ^0.3.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    implements: unisource_flutter
+    platforms:
+      linux:
+        dartPluginClass: UnisourceDesktop
+      macos:
+        dartPluginClass: UnisourceDesktop
+      windows:
+        dartPluginClass: UnisourceDesktop

@@ -1,5 +1,5 @@
 import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Session-scoped Mangayomi preference store backing both JS
 /// (`SharedPreferences.get`/`getString`/`setString`) and Dart

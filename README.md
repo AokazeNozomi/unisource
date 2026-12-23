@@ -46,8 +46,8 @@ Contributions are welcome! To run checks locally:
 
 ```bash
 flutter pub get
-dart analyze --fatal-infos packages/unisource packages/sources/source_runtime
-(cd packages/unisource && dart test) && (cd packages/sources/source_runtime && dart test)
+dart analyze --fatal-infos packages/unisource packages/unisource_api packages/unisource_runner
+(cd packages/unisource && dart test) && (cd packages/unisource_api && dart test) && (cd packages/unisource_runner && dart test)
 ```
 
 ## License

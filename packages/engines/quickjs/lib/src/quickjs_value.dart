@@ -108,17 +108,28 @@ final class JsValue {
 
   /// Sets a property, consuming [value].
   void setProperty(String name, JsValue value) {
-    final Pointer<b.QjsdValue> v = value.detachNative();
-    final int rc = using(
-      (Arena a) => b.qjsd_set_property(context.nativePtr, livePtr, name.toNativeUtf8(allocator: a).cast(), v),
-    );
+    final Pointer<b.JSContext> ctx = context.nativePtr;
+    final Pointer<b.QjsdValue> obj = livePtr;
+    if (!identical(value.context, context)) {
+      throw ArgumentError.value(value, 'value', 'belongs to a different JsContext');
+    }
+    final int rc = using((Arena a) {
+      final Pointer<Char> key = name.toNativeUtf8(allocator: a).cast();
+      final Pointer<b.QjsdValue> v = value.detachNative();
+      return b.qjsd_set_property(ctx, obj, key, v);
+    });
     if (rc < 0) throw context.takeException();
   }
 
   /// Sets an element, consuming [value].
   void setIndex(int index, JsValue value) {
+    final Pointer<b.JSContext> ctx = context.nativePtr;
+    final Pointer<b.QjsdValue> obj = livePtr;
+    if (!identical(value.context, context)) {
+      throw ArgumentError.value(value, 'value', 'belongs to a different JsContext');
+    }
     final Pointer<b.QjsdValue> v = value.detachNative();
-    if (b.qjsd_set_index(context.nativePtr, livePtr, index, v) < 0) throw context.takeException();
+    if (b.qjsd_set_index(ctx, obj, index, v) < 0) throw context.takeException();
   }
 
   /// Frees an owned value. Idempotent; a no-op for borrowed values.

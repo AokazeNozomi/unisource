@@ -26,6 +26,11 @@ typedef _SemPostDart = int Function(ffi.Pointer<ffi.Void>);
 typedef _SemDestroyC = ffi.Int Function(ffi.Pointer<ffi.Void>);
 typedef _SemDestroyDart = int Function(ffi.Pointer<ffi.Void>);
 
+typedef _ErrnoLocationC = ffi.Pointer<ffi.Int32> Function();
+typedef _ErrnoLocationDart = ffi.Pointer<ffi.Int32> Function();
+
+const int _posixEintr = 4;
+
 // ---------------------------------------------------------------------------
 // Windows typedefs
 // ---------------------------------------------------------------------------
@@ -77,6 +82,10 @@ class WasmSemaphore {
 
   final ffi.Pointer<ffi.Void> _ptr;
   final _SemPlatform _platform;
+  bool _disposed = false;
+
+  /// Whether [dispose] has already been called on this handle.
+  bool get isDisposed => _disposed;
 
   /// Pointer address — safe to pass as an int across isolate boundaries.
   int get address => _ptr.address;
@@ -90,6 +99,7 @@ class WasmSemaphore {
   static _SemWaitDart? _semWait;
   static _SemPostDart? _semPost;
   static _SemDestroyDart? _semDestroy;
+  static _ErrnoLocationDart? _errnoLocation;
 
   // Windows
   static _CreateSemaphoreDart? _createSemaphore;
@@ -136,7 +146,17 @@ class WasmSemaphore {
       _semWait = lib.lookupFunction<_SemWaitC, _SemWaitDart>('sem_wait');
       _semPost = lib.lookupFunction<_SemPostC, _SemPostDart>('sem_post');
       _semDestroy = lib.lookupFunction<_SemDestroyC, _SemDestroyDart>('sem_destroy');
+      _errnoLocation = _lookupErrnoLocation(lib);
     }
+  }
+
+  static _ErrnoLocationDart? _lookupErrnoLocation(ffi.DynamicLibrary lib) {
+    for (final symbol in const <String>['__errno_location', '__errno']) {
+      if (lib.providesSymbol(symbol)) {
+        return lib.lookupFunction<_ErrnoLocationC, _ErrnoLocationDart>(symbol);
+      }
+    }
+    return null;
   }
 
   /// Create a new semaphore (initial value = 0 / blocked).
@@ -176,6 +196,7 @@ class WasmSemaphore {
 
   /// Block the calling thread until [signal] is called.
   void wait() {
+    if (_disposed) return;
     switch (_platform) {
       case _SemPlatform.windows:
         const infinite = 0xFFFFFFFF;
@@ -183,12 +204,18 @@ class WasmSemaphore {
       case _SemPlatform.gcd:
         _dispatchSemaphoreWait!(_ptr, _dispatchTimeForever);
       case _SemPlatform.posix:
-        _semWait!(_ptr);
+        while (_semWait!(_ptr) == -1) {
+          final _ErrnoLocationDart? errnoLoc = _errnoLocation;
+          if (errnoLoc != null && errnoLoc().value != _posixEintr) {
+            throw StateError('sem_wait failed (errno=${errnoLoc().value})');
+          }
+        }
     }
   }
 
   /// Wake one waiting thread.
   void signal() {
+    if (_disposed) return;
     switch (_platform) {
       case _SemPlatform.windows:
         _releaseSemaphore!(_ptr, 1, ffi.nullptr);
@@ -199,8 +226,10 @@ class WasmSemaphore {
     }
   }
 
-  /// Release native resources.
+  /// Release native resources. Idempotent.
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     switch (_platform) {
       case _SemPlatform.windows:
         _closeHandle!(_ptr);

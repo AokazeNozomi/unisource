@@ -1,0 +1,63 @@
+name: unisource_flutter
+description: >-
+  App-facing Flutter federated plugin for running Aidoku, Mangayomi, Paperback,
+  and Tachiyomi/Mihon/Aniyomi extensions across Android, iOS, Desktop, and Web.
+version: 0.1.0
+publish_to: none
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0 <4.0.0"
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
+
+dependencies:
+  flutter:
+    sdk: flutter
+  unisource:
+    path: ../unisource
+  unisource_api:
+    path: ../unisource_api
+  unisource_android:
+    path: ../platforms/unisource_android
+  unisource_desktop:
+    path: ../platforms/unisource_desktop
+  unisource_ios:
+    path: ../platforms/unisource_ios
+  unisource_platform_interface:
+    path: ../unisource_platform_interface
+  unisource_web:
+    path: ../platforms/unisource_web
+
+dev_dependencies:
+  app_lints:
+    path: ../dev/app_lints
+  checks: ^0.3.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        default_package: unisource_android
+      ios:
+        default_package: unisource_ios
+      linux:
+        default_package: unisource_desktop
+      macos:
+        default_package: unisource_desktop
+      windows:
+        default_package: unisource_desktop
+      web:
+        default_package: unisource_web

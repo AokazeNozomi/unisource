@@ -160,13 +160,19 @@ const char *qjsd_version(void) { return JS_GetVersion(); }
 
 int64_t qjsd_now_ns(void) {
 #if defined(_WIN32)
-  static LARGE_INTEGER freq;
+  static _Atomic int64_t freq_cached = 0;
+  int64_t freq = atomic_load_explicit(&freq_cached, memory_order_relaxed);
+  if (freq == 0) {
+    LARGE_INTEGER li;
+    QueryPerformanceFrequency(&li);
+    freq = li.QuadPart;
+    atomic_store_explicit(&freq_cached, freq, memory_order_relaxed);
+  }
   LARGE_INTEGER counter;
-  if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
   QueryPerformanceCounter(&counter);
-  int64_t secs = counter.QuadPart / freq.QuadPart;
-  int64_t rem = counter.QuadPart % freq.QuadPart;
-  return secs * 1000000000LL + rem * 1000000000LL / freq.QuadPart;
+  int64_t secs = counter.QuadPart / freq;
+  int64_t rem = counter.QuadPart % freq;
+  return secs * 1000000000LL + rem * 1000000000LL / freq;
 #else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -453,10 +459,22 @@ static JSValue make_error(JSContext *ctx, const char *name,
                           const char *message) {
   JSValue err = JS_NewError(ctx);
   if (JS_IsException(err)) return err;
-  if (message != NULL)
-    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message));
-  if (name != NULL)
-    JS_SetPropertyStr(ctx, err, "name", JS_NewString(ctx, name));
+  if (message != NULL) {
+    JSValue msg = JS_NewString(ctx, message);
+    if (JS_IsException(msg) ||
+        JS_SetPropertyStr(ctx, err, "message", msg) < 0) {
+      JS_FreeValue(ctx, err);
+      return JS_EXCEPTION;
+    }
+  }
+  if (name != NULL) {
+    JSValue nm = JS_NewString(ctx, name);
+    if (JS_IsException(nm) ||
+        JS_SetPropertyStr(ctx, err, "name", nm) < 0) {
+      JS_FreeValue(ctx, err);
+      return JS_EXCEPTION;
+    }
+  }
   return err;
 }
 
@@ -515,7 +533,7 @@ uint8_t *qjsd_get_bytes(JSContext *ctx, QjsdValue *p, size_t *out_len) {
     uint8_t *data = JS_GetArrayBuffer(ctx, &buffer_len, buffer);
     /* The view keeps the buffer alive. */
     JS_FreeValue(ctx, buffer);
-    if (data == NULL || offset + length > buffer_len) {
+    if (data == NULL || offset > buffer_len || length > buffer_len - offset) {
       clear_exception(ctx);
       return NULL;
     }
@@ -578,8 +596,9 @@ QjsdValue *qjsd_object_keys(JSContext *ctx, QjsdValue *obj) {
   JSValue arr = JS_NewArray(ctx);
   if (!JS_IsException(arr)) {
     for (uint32_t i = 0; i < len; i++) {
-      if (JS_SetPropertyUint32(ctx, arr, i,
-                               JS_AtomToString(ctx, tab[i].atom)) < 0) {
+      JSValue key = JS_AtomToString(ctx, tab[i].atom);
+      if (JS_IsException(key) ||
+          JS_SetPropertyUint32(ctx, arr, i, key) < 0) {
         JS_FreeValue(ctx, arr);
         arr = JS_EXCEPTION;
         break;
@@ -676,8 +695,13 @@ QjsdValue *qjsd_new_host_function(JSContext *ctx, const char *name,
   JSValue data = JS_NewInt32(ctx, fn_id);
   JSValue fn = JS_NewCFunctionData(ctx, host_trampoline, length, 0, 1, &data);
   if (!JS_IsException(fn) && name != NULL) {
-    JS_DefinePropertyValueStr(ctx, fn, "name", JS_NewString(ctx, name),
-                              JS_PROP_CONFIGURABLE);
+    JSValue nm = JS_NewString(ctx, name);
+    if (JS_IsException(nm) ||
+        JS_DefinePropertyValueStr(ctx, fn, "name", nm,
+                                  JS_PROP_CONFIGURABLE) < 0) {
+      JS_FreeValue(ctx, fn);
+      fn = JS_EXCEPTION;
+    }
   }
   return box(ctx, fn);
 }
@@ -696,4 +720,13 @@ QjsdValue *qjsd_throw_error(JSContext *ctx, const char *message) {
   JSValue err = make_error(ctx, NULL, message);
   if (JS_IsException(err)) return box(ctx, err);
   return box(ctx, JS_Throw(ctx, err));
+}
+
+QjsdValue *qjsd_throw_uncatchable_error(JSContext *ctx, const char *message) {
+  return box(ctx, JS_ThrowInternalError(ctx, "%s",
+                                        message != NULL ? message : "interrupted"));
+}
+
+QjsdValue *qjsd_throw_out_of_memory(JSContext *ctx) {
+  return box(ctx, JS_ThrowOutOfMemory(ctx));
 }

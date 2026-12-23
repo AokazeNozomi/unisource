@@ -1,0 +1,53 @@
+name: unisource_android
+description: >-
+  Flutter federated Android implementation of unisource_flutter: private
+  :source_runtime service process for Tachi APK sources via JNIgen, native
+  Aidoku/Paperback/Mangayomi host wiring, and mobile WebView support.
+version: 0.1.0
+repository: https://github.com/AokazeNozomi/unisource
+issue_tracker: https://github.com/AokazeNozomi/unisource/issues
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0 <4.0.0"
+resolution: workspace
+
+platforms:
+  android:
+
+dependencies:
+  aidoku_plugin_loader:
+    path: ../../sources/aidoku_plugin_loader
+  flutter:
+    sdk: flutter
+  jni: ^1.2.1
+  jni_flutter: ^1.1.0
+  path: ^1.9.0
+  tachi_plugin_loader:
+    path: ../../sources/tachi_plugin_loader
+  unisource_api:
+    path: ../../unisource_api
+  unisource_platform_interface:
+    path: ../../unisource_platform_interface
+  unisource_runner:
+    path: ../../unisource_runner
+
+dev_dependencies:
+  app_lints:
+    path: ../../dev/app_lints
+  checks: ^0.3.0
+  jnigen: ^1.1.0
+  test: ^1.24.0
+  unisource_test:
+    path: ../../dev/unisource_test
+
+flutter:
+  assets:
+    - notices/
+  plugin:
+    implements: unisource_flutter
+    platforms:
+      android:
+        ffiPlugin: true
+        dartPluginClass: UnisourceAndroid

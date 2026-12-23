@@ -23,12 +23,16 @@ Map<String, Function> buildEnvImports(ImportContext ctx) {
 
   addAlias(map, 'send_partial_result', (int ptr) {
     try {
-      // Layout: [u32 length LE][u32 capacity LE][<length> bytes postcard]
+      // Layout: [i32 totalLen LE][i32 capacity LE][postcard payload]
+      // where `totalLen = 8 + payloadLen`.
       final Uint8List lenBytes = ctx.runner.readMemory(ptr, 4);
-      final int length = ByteData.sublistView(lenBytes).getUint32(0, Endian.little);
-      if (length > 0) {
-        final Uint8List data = ctx.runner.readMemory(ptr + 8, length);
-        ctx.store.addPartialResult(data);
+      final int totalLen = ByteData.sublistView(lenBytes).getInt32(0, Endian.little);
+      if (totalLen >= 8) {
+        final int payloadLen = totalLen - 8;
+        if (payloadLen > 0) {
+          final Uint8List data = ctx.runner.readMemory(ptr + 8, payloadLen);
+          ctx.store.addPartialResult(data);
+        }
       }
     } on Exception catch (e) {
       ctx.onLog?.call('[aidoku] send_partial_result failed: $e');

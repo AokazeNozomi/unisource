@@ -87,7 +87,15 @@ class ReplayEgressGuard private constructor(private val server: ServerSocket) : 
         /** Literal loopback hosts only: deciding must not itself resolve a name. */
         fun isLoopbackLiteral(host: String): Boolean {
             val h = host.removePrefix("[").removeSuffix("]").lowercase()
-            return h == "localhost" || h.startsWith("127.") || h == "::1" || h == "0:0:0:0:0:0:0:1"
+            if (h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1") return true
+            val parts = h.split('.')
+            if (parts.size != 4 || parts[0] != "127") return false
+            return parts.all { octet ->
+                octet.isNotEmpty() &&
+                    octet.all { it in '0'..'9' } &&
+                    (octet.length == 1 || octet[0] != '0') &&
+                    octet.toIntOrNull()?.let { it in 0..255 } == true
+            }
         }
     }
 }

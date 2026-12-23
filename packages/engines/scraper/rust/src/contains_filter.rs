@@ -6,6 +6,7 @@ use scraper::Node;
 pub(crate) struct ContainsFilter {
     pub search_text: String,
     pub kind: ContainsKind,
+    pub regex: Option<Regex>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,8 +62,16 @@ fn get_whole_own_text(node_ref: &NodeRef<Node>) -> String {
         .join("")
 }
 
-fn get_data(node_ref: &NodeRef<Node>) -> String {
-    get_whole_own_text(node_ref)
+fn get_data(el: &scraper::ElementRef, node_ref: &NodeRef<Node>) -> String {
+    if let Node::Element(elem) = node_ref.value() {
+        if matches!(
+            elem.name.local.as_ref(),
+            "script" | "style" | "textarea" | "title"
+        ) {
+            return el.text().collect();
+        }
+    }
+    String::new()
 }
 
 // Ordered longest-prefix-first to avoid `:contains(` matching before `:containsOwn(`.
@@ -119,9 +128,16 @@ pub(crate) fn strip_contains(sel_str: &str) -> (String, Vec<ContainsFilter>) {
                             raw_text.to_string()
                         }
                     };
+                    let regex = match kind {
+                        ContainsKind::Matches | ContainsKind::MatchesOwn => {
+                            Regex::new(&search_text).ok()
+                        }
+                        _ => None,
+                    };
                     filters.push(ContainsFilter {
                         search_text,
                         kind,
+                        regex,
                     });
                     remaining = base;
                     continue 'outer;
@@ -149,20 +165,16 @@ pub(crate) fn matches_filter(
             .contains(&filter.search_text),
         ContainsKind::WholeText => get_whole_text(el).contains(&filter.search_text),
         ContainsKind::WholeOwnText => get_whole_own_text(node_ref).contains(&filter.search_text),
-        ContainsKind::ContainsData => get_data(node_ref)
+        ContainsKind::ContainsData => get_data(el, node_ref)
             .to_lowercase()
             .contains(&filter.search_text),
-        ContainsKind::Matches => {
-            match Regex::new(&filter.search_text) {
-                Ok(re) => re.is_match(&get_element_text(el)),
-                Err(_) => false,
-            }
-        }
-        ContainsKind::MatchesOwn => {
-            match Regex::new(&filter.search_text) {
-                Ok(re) => re.is_match(&get_own_text(node_ref)),
-                Err(_) => false,
-            }
-        }
+        ContainsKind::Matches => filter
+            .regex
+            .as_ref()
+            .is_some_and(|re| re.is_match(&get_element_text(el))),
+        ContainsKind::MatchesOwn => filter
+            .regex
+            .as_ref()
+            .is_some_and(|re| re.is_match(&get_own_text(node_ref))),
     }
 }

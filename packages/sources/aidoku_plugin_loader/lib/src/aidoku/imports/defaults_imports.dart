@@ -19,12 +19,16 @@ Map<String, Function> buildDefaultsImports(ImportContext ctx) => <String, Functi
     if (kind == 6 || value == 0) {
       ctx.store.defaults.remove(key);
     } else {
-      // `value` is a WASM memory pointer to [u32 len LE][u32 cap LE][postcard data].
+      // `value` is a WASM memory pointer to [i32 totalLen LE][i32 cap LE][postcard data]
+      // where `totalLen = 8 + payloadLen`.
       try {
         final Uint8List lenBytes = ctx.runner.readMemory(value, 4);
-        final int length = ByteData.sublistView(lenBytes).getUint32(0, Endian.little);
-        if (length > 0) {
-          ctx.store.defaults[key] = Uint8List.fromList(ctx.runner.readMemory(value + 8, length));
+        final int totalLen = ByteData.sublistView(lenBytes).getInt32(0, Endian.little);
+        if (totalLen >= 8) {
+          final int payloadLen = totalLen - 8;
+          ctx.store.defaults[key] = payloadLen > 0
+              ? Uint8List.fromList(ctx.runner.readMemory(value + 8, payloadLen))
+              : Uint8List(0);
         }
       } on Object catch (e) {
         ctx.onLog?.call('[aidoku] defaults::set failed to read WASM memory: $e');

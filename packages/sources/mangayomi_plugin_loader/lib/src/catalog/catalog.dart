@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_source.dart';
 import 'package:meta/meta.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Upstream Mangayomi app version targeted by this host's JS and Dart bridges.
 ///

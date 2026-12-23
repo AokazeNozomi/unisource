@@ -177,9 +177,11 @@ final class JsRuntime {
       if (result == null) return b.qjsd_new_undefined(ctxPtr);
       return result.detachNative();
     } on JsException catch (e) {
-      if (e.isUncatchable) {
-        // Re-raise an interrupt or out-of-memory condition as such.
-        return _throwError(ctxPtr, e.message);
+      if (e.kind == JsErrorKind.outOfMemory) {
+        return b.qjsd_throw_out_of_memory(ctxPtr);
+      }
+      if (e.isUncatchable || e.kind == JsErrorKind.interrupted) {
+        return _throwUncatchableError(ctxPtr, e.message);
       }
       return _throwError(ctxPtr, e.toString());
     } on Object catch (e) {
@@ -202,6 +204,19 @@ Pointer<b.QjsdValue> _throwError(Pointer<b.JSContext> ctx, String message) {
     malloc.free(text);
   }
 }
+
+/// Throws an uncatchable JS `InternalError` with [message] in [ctx].
+Pointer<b.QjsdValue> _throwUncatchableError(Pointer<b.JSContext> ctx, String message) {
+  final Pointer<Utf8> text = message.toNativeUtf8();
+  try {
+    return b.qjsd_throw_uncatchable_error(ctx, text.cast());
+  } finally {
+    malloc.free(text);
+  }
+}
+
+const int _exceptionDescribeTimeoutNs = 50 * 1000 * 1000;
+const int _exceptionDescribeDefaultMemoryCap = 1024 * 1024;
 
 /// Promise states.
 enum JsPromiseState { notAPromise, pending, fulfilled, rejected }
@@ -230,6 +245,7 @@ final class JsContext {
   final Set<JsValue> _owned = <JsValue>{};
   final Map<int, JsHostFunction> _hostFunctions = <int, JsHostFunction>{};
   int _nextHostId = 1;
+  bool _describingException = false;
 
   bool get isDisposed => _ptr == nullptr;
 
@@ -374,15 +390,25 @@ final class JsContext {
     if (raw == nullptr) {
       return JsException(name: 'InternalError', message: 'out of memory', kind: JsErrorKind.outOfMemory);
     }
+    if (_describingException) {
+      b.qjsd_value_free(ctx, raw);
+      return JsException(name: 'Error', message: 'exception thrown while describing exception');
+    }
     final JsInterruptReason reason = runtime.interruptReason;
     final bool memoryLimitHit = runtime.memoryLimitHit;
     final uncatchable = b.qjsd_is_uncatchable(raw) != 0;
-    // Describing the error allocates and may run getters: lift the memory
-    // limit and deadline for the duration, then restore them.
+    // Describing the error may invoke user getters or `toString()`. Keep a
+    // bounded deadline and memory cap so hostile getters cannot hang or OOM
+    // the worker, then restore the caller's configured limits.
     final int? limit = runtime._memoryLimit;
     final int deadline = runtime._deadline;
-    b.qjsd_runtime_set_memory_limit(runtime._ptr, -1);
-    b.qjsd_runtime_set_deadline(runtime._ptr, 0);
+    final int now = b.qjsd_now_ns();
+    final int maxDescribeDeadline = now + _exceptionDescribeTimeoutNs;
+    final describeDeadline = deadline > now && deadline < maxDescribeDeadline ? deadline : maxDescribeDeadline;
+    final int describeMemoryLimit = limit ?? (runtime.allocatedBytes + _exceptionDescribeDefaultMemoryCap);
+    b.qjsd_runtime_set_memory_limit(runtime._ptr, describeMemoryLimit);
+    b.qjsd_runtime_set_deadline(runtime._ptr, describeDeadline);
+    _describingException = true;
     final exception = JsValue.owned(this, raw);
     try {
       return JsException.describe(
@@ -394,6 +420,10 @@ final class JsContext {
       );
     } finally {
       exception.dispose();
+      _describingException = false;
+      if (reason == JsInterruptReason.none && !memoryLimitHit) {
+        b.qjsd_runtime_clear_interrupt(runtime._ptr);
+      }
       b.qjsd_runtime_set_memory_limit(runtime._ptr, limit ?? -1);
       b.qjsd_runtime_set_deadline(runtime._ptr, deadline);
     }

@@ -162,6 +162,12 @@ class InteractionDeadlineTest {
         val next = BoundRecorder().also { second.guard = it }
         second.pauseDeadline()
         assertEquals(listOf("pause 2500"), next.calls)
+        // An interactionStarted arriving before attachGuard still pauses the guard once attached.
+        val third = task()
+        third.interactionStarted(1_500L)
+        val late = BoundRecorder()
+        third.attachGuard(late)
+        assertEquals(listOf("pause 1500"), late.calls)
     }
 
     @Test

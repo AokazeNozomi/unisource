@@ -32,7 +32,8 @@ Future<List<MVideo>> extractOkru(MangayomiExtractorContext ctx, String url) asyn
       }
     }
     return videos;
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

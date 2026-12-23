@@ -24,6 +24,7 @@ class WorkerPackageStore(
     class LoadedState(val pkg: ExtensionPackage, val artifact: ArtifactBinding, val ops: SourceOperations)
 
     private val packages = ConcurrentHashMap<String, LoadedState>()
+    private val loadLock = Any()
     private val envIds = AtomicLong(0)
 
     operator fun get(packageId: String): LoadedState? = packages[packageId]
@@ -48,33 +49,30 @@ class WorkerPackageStore(
         if (trusted.isEmpty()) {
             throw ArtifactException("artifact.prepare carries no trustedSigners; refusing to verify ${artifact.kind} without a stored trust anchor")
         }
+        output.parentFile?.mkdirs()
+        val staging = Files.createTempDirectory(output.parentFile?.toPath() ?: File(".").toPath(), ".prepare-").toFile()
         try {
-            output.parentFile?.mkdirs()
-            val staging = Files.createTempDirectory(output.parentFile?.toPath() ?: File(".").toPath(), ".prepare-").toFile()
-            try {
-                // Verify a private copy so the bytes checked are the bytes converted or staged.
-                val copy = File(staging, "input.bin")
-                input.copyTo(copy, overwrite = true)
-                Digests.requireSha256(copy, artifact.sha256, "Input artifact")
-                // KTD5/KTD11: a platform rewrite pass applies identically to both artifact paths, after verification.
-                val rewrite = options.platform.artifactRewrite
-                val unrewritten = if (rewrite == null) output else File(staging, "prepared.bin")
-                val prepared = runtime.prepare(artifact.kind, copy, unrewritten, trusted)
-                if (rewrite != null) {
-                    val rewritten = File(staging, "rewritten.bin")
-                    rewrite.rewrite(unrewritten, rewritten)
-                    // The staging directory sits beside the output, so this is a same-directory atomic replace.
-                    Files.move(rewritten.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-                }
-                val digest = Digests.sha256(output)
-                val versions = listOfNotNull(prepared.converterVersion, rewrite?.version, WorkerOptions.HOST_COMPATIBILITY)
-                return ArtifactPrepareResponse(ArtifactBinding(digest, prepared.kind, artifact.version), prepared.producer, versions.joinToString("+"))
-            } finally {
-                staging.deleteRecursively()
+            // Verify a private copy so the bytes checked are the bytes converted or staged.
+            val copy = File(staging, "input.bin")
+            input.copyTo(copy, overwrite = true)
+            Digests.requireSha256(copy, artifact.sha256, "Input artifact")
+            // KTD5/KTD11: a platform rewrite pass applies identically to both artifact paths, after verification.
+            val rewrite = options.platform.artifactRewrite
+            val unrewritten = File(staging, "prepared.bin")
+            val prepared = runtime.prepare(artifact.kind, copy, unrewritten, trusted)
+            val finalStaged = if (rewrite != null) {
+                File(staging, "rewritten.bin").also { rewrite.rewrite(unrewritten, it) }
+            } else {
+                unrewritten
             }
-        } catch (t: Throwable) {
-            output.delete()
-            throw t
+            val digest = Digests.sha256(finalStaged)
+            // The staging directory sits beside the output, so this is a same-directory atomic replace;
+            // any failure earlier leaves a pre-existing output file untouched.
+            Files.move(finalStaged.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            val versions = listOfNotNull(prepared.converterVersion, rewrite?.version, WorkerOptions.HOST_COMPATIBILITY)
+            return ArtifactPrepareResponse(ArtifactBinding(digest, prepared.kind, artifact.version), prepared.producer, versions.joinToString("+"))
+        } finally {
+            staging.deleteRecursively()
         }
     }
 
@@ -97,18 +95,25 @@ class WorkerPackageStore(
             throw t
         }
         // Source IDs are unique across every package hosted in this worker (U11); report both identities.
-        for (other in packages.values) {
-            val clash = pkg.sources.map { it.id }.intersect(other.pkg.sources.map { it.id }.toSet())
-            if (clash.isNotEmpty()) {
-                closePackage(pkg)
-                throw ArtifactException(
-                    "source IDs ${clash.sorted()} of $packageId (${artifact.sha256}) are already hosted by " +
-                        "${other.pkg.packageId} (${other.artifact.sha256})",
-                )
-            }
-        }
         val state = LoadedState(pkg, artifact, SourceOperations(pkg, artifact))
-        packages[packageId] = state
+        val collisionMessage: String? = synchronized(loadLock) {
+            val newIds = pkg.sources.map { it.id }.toSet()
+            var error: String? = null
+            for (other in packages.values) {
+                val clash = newIds.intersect(other.pkg.sources.map { it.id }.toSet())
+                if (clash.isNotEmpty()) {
+                    error = "source IDs ${clash.sorted()} of $packageId (${artifact.sha256}) are already hosted by " +
+                        "${other.pkg.packageId} (${other.artifact.sha256})"
+                    break
+                }
+            }
+            if (error == null) packages[packageId] = state
+            error
+        }
+        if (collisionMessage != null) {
+            closePackage(pkg)
+            throw ArtifactException(collisionMessage)
+        }
         val requiresBrowser = SourceOperations.referencesWebView(path)
         val family = ExtensionFactories.apiFamily(pkg.manifest.libVersion)
         return PackageLoadResponse(

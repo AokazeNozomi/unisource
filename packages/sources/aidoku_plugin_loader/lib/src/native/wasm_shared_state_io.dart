@@ -30,6 +30,10 @@ class WasmSharedState {
   final ffi.Pointer<ffi.Int64> _bufferLenSlot; // byte count
   final ffi.Pointer<ffi.Int64> _headersPtrSlot; // address of headers JSON bytes
   final ffi.Pointer<ffi.Int64> _headersLenSlot; // headers byte count
+  bool _disposed = false;
+
+  /// Whether [dispose] has already been called.
+  bool get isDisposed => _disposed;
 
   int get resultSlotAddress => _resultSlot.address;
   int get statusSlotAddress => _statusSlot.address;
@@ -48,6 +52,7 @@ class WasmSharedState {
     required Uint8List body,
     Map<String, String>? headers,
   }) {
+    if (_disposed) return;
     _freeBuffer();
     _freeHeaders();
     _statusSlot.value = statusCode;
@@ -78,6 +83,7 @@ class WasmSharedState {
   }
 
   void writeError() {
+    if (_disposed) return;
     _freeBuffer();
     _freeHeaders();
     _resultSlot.value = -1;
@@ -136,6 +142,8 @@ class WasmSharedState {
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     _freeBuffer();
     _freeHeaders();
     calloc

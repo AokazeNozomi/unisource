@@ -60,25 +60,41 @@ jobs:
         run: |
           dart format --output=none --set-exit-if-changed \
             packages/unisource \
-            packages/sources/source_runtime \
+            packages/unisource_api \
+            packages/unisource_runner \
+            packages/unisource_webview \
+            packages/unisource_platform_interface \
+            packages/unisource_flutter \
+            packages/platforms/unisource_android \
+            packages/platforms/unisource_ios \
+            packages/platforms/unisource_desktop \
+            packages/platforms/unisource_web \
             packages/sources/tachi_plugin_loader \
             packages/sources/aidoku_plugin_loader \
             packages/sources/paperback_plugin_loader \
             packages/sources/mangayomi_plugin_loader \
             packages/sources/js_source_runtime \
-            packages/dev/source_runtime_testing
+            packages/dev/unisource_test
 
       - name: Analyze workspace packages
         run: |
           dart analyze --fatal-infos \
             packages/unisource \
-            packages/sources/source_runtime \
+            packages/unisource_api \
+            packages/unisource_runner \
+            packages/unisource_webview \
+            packages/unisource_platform_interface \
+            packages/unisource_flutter \
+            packages/platforms/unisource_android \
+            packages/platforms/unisource_ios \
+            packages/platforms/unisource_desktop \
+            packages/platforms/unisource_web \
             packages/sources/tachi_plugin_loader \
             packages/sources/aidoku_plugin_loader \
             packages/sources/paperback_plugin_loader \
             packages/sources/mangayomi_plugin_loader \
             packages/sources/js_source_runtime \
-            packages/dev/source_runtime_testing
+            packages/dev/unisource_test
 
   test:
     name: Test (${{ matrix.os }})
@@ -130,9 +146,12 @@ jobs:
         shell: bash
         run: |
           (cd packages/unisource && dart test)
-          (cd packages/sources/source_runtime && dart test)
+          (cd packages/unisource_api && dart test)
+          (cd packages/unisource_runner && dart test)
           (cd packages/sources/tachi_plugin_loader && dart test)
-          (cd packages/dev/source_runtime_testing && dart test)
+          (cd packages/dev/unisource_test && dart test)
+          (cd packages/unisource_platform_interface && flutter test --no-pub)
+          (cd packages/unisource_flutter && flutter test --no-pub)
 
       - name: Setup Java JDK (Tachi JVM worker)
         if: runner.os == 'Linux'
@@ -173,4 +192,5 @@ jobs:
       - name: Run web-compatible tests in Chrome
         run: |
           (cd packages/unisource && dart test --platform chrome)
-          (cd packages/sources/source_runtime && dart test --platform chrome)
+          (cd packages/unisource_api && dart test --platform chrome)
+          (cd packages/dev/unisource_test && dart test --platform chrome)

@@ -9,7 +9,7 @@ import 'package:paperback_plugin_loader/src/host/network.dart';
 import 'package:paperback_plugin_loader/src/paperback_runtime.dart';
 import 'package:paperback_plugin_loader/src/runtime/paperback_isolate.dart';
 import 'package:paperback_plugin_loader/src/runtime/runtime_limits.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Decides whether a bundle may run, asked for its `(trustKey, fingerprint)`
 /// pair (KTD6): `null` admits it, a [TrustFailure] refuses it with its reason.
@@ -55,10 +55,23 @@ final class PaperbackSourceProvider implements SourceProvider {
 
   /// Fetches and parses [repository]'s catalog.
   Future<SourceOutcome<PaperbackCatalog>> fetchCatalog(Uri repository, {CancellationToken? cancel}) async {
+    if (cancel != null && cancel.isCancelled) {
+      return SourceFailed<PaperbackCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+    }
     final Uri url = PaperbackCatalog.catalogUrl(repository);
     try {
-      final http.Response response = await client.get(url);
-      if (response.statusCode != 200) {
+      final Future<http.Response> req = client.get(url);
+      final http.Response? response = cancel == null
+          ? await req
+          : await Future.any<http.Response?>(<Future<http.Response?>>[
+              req,
+              cancel.whenCancelled.then((_) => null),
+            ]);
+      if (cancel != null && (cancel.isCancelled || response == null)) {
+        unawaited(req.then((_) {}, onError: (Object _, StackTrace _) {}));
+        return SourceFailed<PaperbackCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
+      if (response!.statusCode != 200) {
         return SourceFailed<PaperbackCatalog>(SourceErrorFailure('Catalog $url answered HTTP ${response.statusCode}'));
       }
       final PaperbackCatalog catalog = PaperbackCatalog.parse(repository, utf8.decode(response.bodyBytes));
@@ -69,6 +82,9 @@ final class PaperbackSourceProvider implements SourceProvider {
     } on FormatException catch (e) {
       return SourceFailed<PaperbackCatalog>(UnsupportedApiFailure('Catalog $url: ${e.message}'));
     } on Object catch (e) {
+      if (cancel != null && cancel.isCancelled) {
+        return SourceFailed<PaperbackCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
       return SourceFailed<PaperbackCatalog>(SourceErrorFailure('Catalog $url could not be fetched: $e'));
     }
   }
@@ -148,6 +164,7 @@ final class PaperbackSourceProvider implements SourceProvider {
     } on Object catch (e) {
       return SourceFailed<SourcePackage>(ArtifactIncompatibleFailure('Could not read verified bundle: $e'));
     }
+    PaperbackIsolateHost? spawnedHost;
     final BrowserPort? port = browserPort;
     final PaperbackHostBrowser? browser = port == null
         ? null
@@ -162,8 +179,10 @@ final class PaperbackSourceProvider implements SourceProvider {
             resultTimeout: limits.operationDeadline,
             interactionTimeout: interactionTimeout,
             cloudflareAutoSolveWait: cloudflareAutoSolveWait,
+            pauseDeadline: () => spawnedHost?.pauseDeadline(),
+            resumeDeadline: () => spawnedHost?.resumeDeadline(),
           );
-    final PaperbackIsolateHost isolateHost = await PaperbackIsolateHost.spawn(
+    final PaperbackIsolateHost isolateHost = spawnedHost = await PaperbackIsolateHost.spawn(
       limits: limits,
       http: PaperbackHttp(_siteClient),
       browser: browser,

@@ -7,19 +7,22 @@ import 'dart:io';
 import 'package:args/args.dart';
 
 const List<String> _testPackages = <String>[
-  'sources/source_runtime',
+  'unisource',
+  'unisource_api',
+  'unisource_runner',
+  'unisource_platform_interface',
+  'unisource_flutter',
   'sources/js_source_runtime',
   'sources/aidoku_plugin_loader',
   'sources/mangayomi_plugin_loader',
   'sources/paperback_plugin_loader',
   'sources/tachi_plugin_loader',
-  'sources/source_runtime_flutter',
-  'platforms/source_runtime_android',
-  'platforms/source_runtime_ios',
+  'platforms/unisource_android',
+  'platforms/unisource_ios',
   'engines/jsoup',
   'engines/quickjs',
   'engines/wasm3',
-  'dev/source_runtime_testing',
+  'dev/unisource_test',
 ];
 
 final class _Step {
@@ -49,18 +52,18 @@ List<_Step> _steps(String os) {
         'packages/$p/test',
         '--no-pub',
       ]),
-    const _Step('test:desktop_webview', <String>[
+    const _Step('test:unisource_webview', <String>[
       'flutter',
       'test',
-      'packages/platforms/desktop_webview/test',
+      'packages/unisource_webview/test',
       '--no-pub',
       '--concurrency',
       '1',
     ]),
-    const _Step('cargo:desktop_webview', <String>[
+    const _Step('cargo:unisource_webview', <String>[
       'cargo',
       'test',
-    ], dir: 'packages/platforms/desktop_webview/helper'),
+    ], dir: 'packages/unisource_webview/helper'),
     const _Step('cargo:scraper', <String>[
       'cargo',
       'test',
@@ -79,7 +82,9 @@ Future<void> main(List<String> args) async {
       ? 'windows'
       : Platform.isLinux
       ? 'linux'
-      : throw UnsupportedError('Windows or Linux only.');
+      : Platform.isMacOS
+      ? 'macos'
+      : throw UnsupportedError('Unsupported host OS: ${Platform.operatingSystem}');
   final List<String> only = opts.multiOption('only');
   final List<String> skip = opts.multiOption('skip');
   final List<_Step> steps = _steps(os)
@@ -129,13 +134,9 @@ Future<void> main(List<String> args) async {
 
 Map<String, String>? _gradleEnvironment() {
   final exe = Platform.isWindows ? 'java.exe' : 'java';
-  for (final home in <String?>[
-    Platform.environment['TACHI_JAVA_HOME'],
-    if (Platform.isWindows) r'C:\Program Files\Amazon Corretto\jdk21.0.13_1',
-  ]) {
-    if (home != null && File('$home/bin/$exe').existsSync()) {
-      return <String, String>{...Platform.environment, 'JAVA_HOME': home};
-    }
+  final String? explicit = Platform.environment['TACHI_JAVA_HOME'] ?? Platform.environment['JAVA_HOME'];
+  if (explicit != null && File('$explicit/bin/$exe').existsSync()) {
+    return <String, String>{...Platform.environment, 'JAVA_HOME': explicit};
   }
   return null;
 }

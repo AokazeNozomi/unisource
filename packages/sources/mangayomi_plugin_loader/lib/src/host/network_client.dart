@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpDate;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:js_source_runtime/js_source_runtime.dart';
-import 'package:source_runtime/source_runtime.dart'
+import 'package:unisource_runner/unisource_runner.dart'
     show BrowserCookie, CancellationToken, ReplayMissException, hostRequestTimeout;
 
 /// Callback invoked when a Mangayomi HTTP response hits a Cloudflare challenge.
@@ -73,6 +74,7 @@ final class MangayomiHttp {
       followRedirects: followRedirects,
       maxRedirects: maxRedirects,
       maxBodyBytes: limit,
+      cancel: cancel,
     );
 
     if (CloudflareChallengeSolver.isChallengeResponse(
@@ -106,6 +108,7 @@ final class MangayomiHttp {
         followRedirects: followRedirects,
         maxRedirects: maxRedirects,
         maxBodyBytes: limit,
+        cancel: cancel,
       );
     }
 
@@ -159,24 +162,55 @@ final class MangayomiHttp {
     required bool followRedirects,
     required int maxRedirects,
     required int maxBodyBytes,
+    CancellationToken? cancel,
   }) async {
     Uri currentUri = _parseAllowedUri(url);
     var currentMethod = method;
     var currentBody = body;
+    final Map<String, String>? currentHeaders = headers == null ? null : Map<String, String>.of(headers);
     var redirects = 0;
 
     while (true) {
-      final http.Request req = _buildRequest(currentMethod, currentUri, headers, currentBody);
+      if (cancel != null && cancel.isCancelled) {
+        throw HostCallError(
+          '[cancelled] ${cancel.reason ?? 'Request cancelled'}',
+          details: <String, Object?>{'url': currentUri.toString()},
+        );
+      }
+      final http.Request req = _buildRequest(currentMethod, currentUri, currentHeaders, currentBody);
       req.followRedirects = false;
       final http.StreamedResponse streamed;
       final Uint8List responseBytes;
       try {
-        streamed = await client.send(req).timeout(defaultTimeout);
+        final Future<http.StreamedResponse> sendFuture = client.send(req).timeout(defaultTimeout);
+        if (cancel == null) {
+          streamed = await sendFuture;
+        } else {
+          final http.StreamedResponse? res = await Future.any<http.StreamedResponse?>(<Future<http.StreamedResponse?>>[
+            sendFuture,
+            cancel.whenCancelled.then((_) => null),
+          ]);
+          if (cancel.isCancelled || res == null) {
+            unawaited(
+              sendFuture.then(
+                (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
+                onError: (Object _, StackTrace _) {},
+              ),
+            );
+            throw HostCallError(
+              '[cancelled] ${cancel.reason ?? 'Request cancelled'}',
+              details: <String, Object?>{'url': currentUri.toString()},
+            );
+          }
+          streamed = res;
+        }
         responseBytes = await readBoundedBody(
           streamed,
           maxBodyBytes,
           url: currentUri.toString(),
-        ).timeout(defaultTimeout);
+          timeout: defaultTimeout,
+          cancel: cancel,
+        );
       } on ReplayMissException catch (e) {
         captureMisses.add(e.requestKey);
         throw HostCallError(
@@ -204,11 +238,22 @@ final class MangayomiHttp {
 
       if (followRedirects && isRedirect && redirects < maxRedirects) {
         redirects++;
-        currentUri = _parseAllowedUri(currentUri.resolve(location).toString());
+        final Uri nextUri = _parseAllowedUri(currentUri.resolve(location).toString());
+        if (!_sameOrigin(currentUri, nextUri) && currentHeaders != null) {
+          currentHeaders.removeWhere((String k, String _) {
+            final String lower = k.toLowerCase();
+            return lower == 'authorization' || lower == 'cookie';
+          });
+        }
+        currentUri = nextUri;
         if (streamed.statusCode == 301 || streamed.statusCode == 302 || streamed.statusCode == 303) {
           if (currentMethod != 'GET' && currentMethod != 'HEAD') {
             currentMethod = 'GET';
             currentBody = null;
+            currentHeaders?.removeWhere((String k, String _) {
+              final String lower = k.toLowerCase();
+              return lower == 'content-type' || lower == 'content-length';
+            });
           }
         }
         continue;
@@ -299,6 +344,7 @@ final class MangayomiHttp {
   }
 
   void _captureSetCookies(String host, List<String> rawHeaders) {
+    final DateTime now = DateTime.now().toUtc();
     for (final header in rawHeaders) {
       final List<String> parts = header.split(';');
       if (parts.isEmpty) continue;
@@ -308,6 +354,8 @@ final class MangayomiHttp {
       final String value = parts.first.substring(eq + 1).trim();
       String? domain;
       String? path;
+      DateTime? expires;
+      int? maxAgeSeconds;
       var secure = false;
       var httpOnly = false;
       for (final String attr in parts.skip(1)) {
@@ -320,12 +368,32 @@ final class MangayomiHttp {
             if (val.isNotEmpty) domain = val;
           case 'path':
             if (val.isNotEmpty) path = val;
+          case 'expires':
+            if (val.isNotEmpty) {
+              try {
+                expires = HttpDate.parse(val).toUtc();
+              } on Object {
+                // Ignore unparseable Expires per RFC 6265.
+              }
+            }
+          case 'max-age':
+            final int? parsed = int.tryParse(val);
+            if (parsed != null) maxAgeSeconds = parsed;
           case 'secure':
             secure = true;
           case 'httponly':
             httpOnly = true;
         }
       }
+      if (domain != null && !_isAllowedCookieDomain(host, domain)) {
+        continue;
+      }
+      // RFC 6265: Max-Age takes precedence over Expires.
+      final DateTime? effectiveExpires = maxAgeSeconds != null
+          ? (maxAgeSeconds <= 0
+                ? DateTime.fromMillisecondsSinceEpoch(0, isUtc: true)
+                : now.add(Duration(seconds: maxAgeSeconds)))
+          : expires;
       _storeCookie(
         host,
         BrowserCookie(
@@ -333,19 +401,60 @@ final class MangayomiHttp {
           value: value,
           domain: domain ?? host,
           path: path ?? '/',
+          expires: effectiveExpires,
           secure: secure,
           httpOnly: httpOnly,
         ),
+        now: now,
       );
     }
   }
 
-  void _storeCookie(String fallbackHost, BrowserCookie cookie) {
-    final key = '${(cookie.domain ?? fallbackHost).toLowerCase()}|${cookie.name}';
+  void _storeCookie(String fallbackHost, BrowserCookie cookie, {DateTime? now}) {
+    final DateTime current = (now ?? DateTime.now()).toUtc();
+    final String normalizedDomain = (cookie.domain ?? fallbackHost).replaceFirst(RegExp(r'^\.'), '').toLowerCase();
+    final key = '$normalizedDomain|${cookie.name}';
+    final DateTime? expires = cookie.expires;
+    if (expires != null && !expires.toUtc().isAfter(current)) {
+      _cookies.remove(key);
+      return;
+    }
     _cookies[key] = cookie;
   }
 
-  List<BrowserCookie> _cookiesFor(Uri uri) => _cookies.values.where((BrowserCookie c) => c.matchesUrl(uri)).toList();
+  List<BrowserCookie> _cookiesFor(Uri uri) {
+    final DateTime now = DateTime.now().toUtc();
+    final expiredKeys = <String>[];
+    final matched = <BrowserCookie>[];
+    for (final MapEntry<String, BrowserCookie> entry in _cookies.entries) {
+      final BrowserCookie cookie = entry.value;
+      final DateTime? expires = cookie.expires;
+      if (expires != null && !expires.toUtc().isAfter(now)) {
+        expiredKeys.add(entry.key);
+        continue;
+      }
+      if (cookie.matchesUrl(uri)) matched.add(cookie);
+    }
+    expiredKeys.forEach(_cookies.remove);
+    return matched;
+  }
+
+  static bool _sameOrigin(Uri a, Uri b) {
+    int portOf(Uri u) => u.hasPort ? u.port : (u.scheme.toLowerCase() == 'https' ? 443 : 80);
+    return a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        portOf(a) == portOf(b);
+  }
+
+  static bool _isAllowedCookieDomain(String requestHost, String rawDomain) {
+    final String host = requestHost.toLowerCase();
+    final String domain = rawDomain.trim().replaceFirst(RegExp(r'^\.'), '').toLowerCase();
+    if (domain.isEmpty) return false;
+    if (host == domain) return true;
+    // Reject single-label domains (e.g. "com") when setting cookies for a subdomain.
+    if (!domain.contains('.')) return false;
+    return host.endsWith('.$domain');
+  }
 
   /// Clears session cookies and solved user agent.
   void clearSessionState() {

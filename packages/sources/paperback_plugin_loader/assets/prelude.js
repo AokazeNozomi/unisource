@@ -184,9 +184,33 @@
     return out;
   };
 
+  function originOf(rawUrl) {
+    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]+)/.exec(String(rawUrl || ''));
+    if (!m) return '';
+    const scheme = m[1].toLowerCase();
+    let authority = m[2].toLowerCase();
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) authority = authority.slice(at + 1);
+    const defaultPort = scheme === 'http' ? ':80' : scheme === 'https' ? ':443' : '';
+    if (defaultPort && authority.endsWith(defaultPort)) {
+      authority = authority.slice(0, -defaultPort.length);
+    }
+    return scheme + '://' + authority;
+  }
+
+  function stripHeaders(headers, lowerNames) {
+    const out = {};
+    for (const k of Object.keys(headers || {})) {
+      if (!lowerNames.has(k.toLowerCase())) out[k] = headers[k];
+    }
+    return out;
+  }
+
   // Follows redirects for one logical request. `next(proposed, response)` may
   // replace or cancel (return undefined) the proposed request. Each hop is one
-  // host exchange; cookies set by a hop travel with the next hop.
+  // host exchange; cookies set by a hop travel with the next same-origin hop.
+  // Cross-origin redirects strip Authorization and Cookie headers/cookies;
+  // method downgrades (e.g. POST->GET) strip Content-Type and Content-Length.
   globalThis.__pbFetchFollowing = async function (wire, next, maxRedirects = 10) {
     let current = wire;
     // Every hop's cookies, oldest first, for hosts that keep a cookie jar.
@@ -198,14 +222,28 @@
       if (!redirect || hop >= maxRedirects) return { raw, request: current, hops };
       const method = String(current.method || 'GET').toUpperCase();
       const keepMethod = raw.status === 307 || raw.status === 308 || (method === 'GET' || method === 'HEAD');
+      const sameOrigin = originOf(raw.url) !== '' && originOf(raw.url) === originOf(redirect);
+      const toStrip = new Set();
+      if (!sameOrigin) {
+        toStrip.add('authorization');
+        toStrip.add('cookie');
+      }
+      if (!keepMethod) {
+        toStrip.add('content-type');
+        toStrip.add('content-length');
+      }
+      const nextHeaders = toStrip.size > 0 ? stripHeaders(current.headers, toStrip) : { ...(current.headers || {}) };
+      const nextCookies = sameOrigin ? { ...(current.cookies || {}) } : {};
+      if (sameOrigin) {
+        for (const c of globalThis.__pbParseSetCookie(raw.setCookie, raw.url)) nextCookies[c.name] = c.value;
+      }
       let proposed = {
         url: redirect,
         method: keepMethod ? method : 'GET',
-        headers: { ...(current.headers || {}) },
+        headers: nextHeaders,
         body: keepMethod ? current.body : undefined,
-        cookies: { ...(current.cookies || {}) },
+        cookies: nextCookies,
       };
-      for (const c of globalThis.__pbParseSetCookie(raw.setCookie, raw.url)) proposed.cookies[c.name] = c.value;
       if (next) {
         proposed = await next(proposed, raw);
         if (!proposed) return { raw, request: current, hops };

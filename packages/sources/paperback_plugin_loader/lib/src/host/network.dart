@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:paperback_plugin_loader/src/runtime/bounded_body.dart';
 import 'package:paperback_plugin_loader/src/runtime/promise_bridge.dart';
-import 'package:source_runtime/source_runtime.dart' show ReplayMissException, hostRequestTimeout;
+import 'package:unisource_runner/unisource_runner.dart' show ReplayMissException, hostRequestTimeout;
 
 /// One HTTP exchange for the Paperback host (`__pbHost.fetch`).
 ///
@@ -67,10 +67,20 @@ final class PaperbackHttp {
     final Object? cookies = wire['cookies'];
     if (cookies is Map<String, Object?> && cookies.isNotEmpty) {
       // The 0.9 reference host's format: " a=1; b=2;" trimmed. Header names
-      // are case-insensitive, so a source's own `cookie` header is extended
-      // rather than replaced.
+      // are case-insensitive, so a source's own `Cookie`/`cookie` header is
+      // extended rather than replaced or duplicated.
       final String pairs = cookies.entries.map((MapEntry<String, Object?> e) => '${e.key}=${e.value};').join(' ');
-      final String? existing = request.headers['cookie'];
+      String? existingKey;
+      for (final String k in request.headers.keys) {
+        if (k.toLowerCase() == 'cookie') {
+          existingKey = k;
+          break;
+        }
+      }
+      final String? existing = existingKey == null ? null : request.headers[existingKey];
+      if (existingKey != null && existingKey != 'Cookie') {
+        request.headers.remove(existingKey);
+      }
       request.headers['Cookie'] = existing == null || existing.isEmpty ? pairs : '${existing.trimRight()} $pairs';
     }
     final Object? timeoutMs = wire['timeoutMs'];
@@ -81,7 +91,7 @@ final class PaperbackHttp {
     final Uint8List body;
     try {
       streamed = await client.send(request).timeout(timeout);
-      body = await readBoundedBody(streamed, maxBodyBytes, url: url).timeout(timeout);
+      body = await readBoundedBody(streamed, maxBodyBytes, url: url, timeout: timeout);
     } on ReplayMissException catch (e) {
       captureMisses.add(e.requestKey);
       throw HostCallError(

@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:js_source_runtime/src/quickjs_runtime.dart';
 import 'package:meta/meta.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// An asynchronous host call that JS awaits as a promise.
 ///
@@ -81,6 +81,11 @@ final class PromiseBridge {
       }
     } on JsException catch (e) {
       _fatal ??= _runtime.failureFor(e);
+    } on Object catch (e) {
+      _fatal ??= JsRuntimeException(
+        SourceErrorFailure('Host call result could not be converted to JS: $e'),
+        reason: JsFailureReason.sourceError,
+      );
     } finally {
       call.dispose();
       _signal();
@@ -92,10 +97,15 @@ final class PromiseBridge {
       error is HostCallError ? error.message : error.toString(),
       name: 'HostCallError',
     );
-    if (error is HostCallError && error.details.isNotEmpty) {
-      err.setProperty('details', context.fromDart(error.details));
+    try {
+      if (error is HostCallError && error.details.isNotEmpty) {
+        err.setProperty('details', context.fromDart(error.details));
+      }
+      return err;
+    } on Object {
+      err.dispose();
+      rethrow;
     }
-    return err;
   }
 
   void _signal() {

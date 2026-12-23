@@ -9,8 +9,8 @@ import 'dart:io';
 
 import 'package:checks/checks.dart';
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
-import 'package:source_runtime/source_contracts.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 import 'support/paperback_scenarios.dart';
 

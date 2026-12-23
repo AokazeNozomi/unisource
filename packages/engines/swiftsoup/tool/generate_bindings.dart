@@ -5,7 +5,7 @@
 //   - Run: dart pub get
 //
 // Usage:
-//   cd packages/swiftsoup
+//   cd packages/engines/swiftsoup
 //   dart run tool/generate_bindings.dart
 //
 // This will:
@@ -176,7 +176,7 @@ String? _extractBridgeInterface(String headerContent) {
     'SwiftSoupWrapper-Swift.h.',
   );
   buf.writeln(
-    '// Re-run: cd packages/swiftsoup && '
+    '// Re-run: cd packages/engines/swiftsoup && '
     'dart run tool/generate_bindings.dart',
   );
   buf.writeln();

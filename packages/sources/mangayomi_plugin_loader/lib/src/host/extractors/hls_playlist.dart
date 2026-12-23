@@ -1,9 +1,11 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:js_source_runtime/js_source_runtime.dart';
 import 'package:mangayomi_plugin_loader/src/host/network_client.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_runner/unisource_runner.dart'
+    show CancellationToken, CancelledFailure, InteractionRequiredFailure, ReplayMissException, SourceFailure;
 
 /// Shared HTTP + HLS context passed to every built-in Mangayomi video/cloud
 /// extractor so all requests honor session cookies, bounded bodies, capture
@@ -106,4 +108,26 @@ Map<String, String> parseExtractorHeaders(Object? raw) {
     }
   }
   return const <String, String>{};
+}
+
+/// Returns true when [error] is a host control-flow signal (`[capture-miss]`,
+/// `[interaction-required]`, or cancellation) that video/file extractors must
+/// propagate rather than swallow as an empty result list.
+bool shouldRethrowExtractorError(Object error, {CancellationToken? cancel}) {
+  if (cancel != null && cancel.isCancelled) return true;
+  if (error is ReplayMissException) return true;
+  if (error is BrowserStepException) {
+    final SourceFailure f = error.failure;
+    return f is InteractionRequiredFailure ||
+        f is CancelledFailure ||
+        f.message.contains('[capture-miss]') ||
+        f.message.contains('No committed capture');
+  }
+  if (error is HostCallError) {
+    return error.message.contains('[capture-miss]') ||
+        error.message.contains('[interaction-required]') ||
+        error.message.contains('[cancelled]');
+  }
+  final text = '$error';
+  return text.contains('[capture-miss]') || text.contains('[interaction-required]') || text.contains('[cancelled]');
 }

@@ -75,7 +75,9 @@ class SourceOperations(private val pkg: ExtensionPackage, private val artifact: 
         val revision = request.settingsRevision
         val source = resolveSource(identity, revision) as? CatalogueSource
             ?: throw WorkerError(ErrorCode.UNSUPPORTED_API, "source ${identity.sourceId} is not a catalogue source")
-        val page = request.cursor?.let { it.toIntOrNull() ?: throw WorkerError(ErrorCode.STALE_REFERENCE, "unknown cursor $it") } ?: 1
+        val page = request.cursor?.let {
+            it.toIntOrNull()?.takeIf { n -> n >= 1 } ?: throw WorkerError(ErrorCode.STALE_REFERENCE, "unknown cursor $it")
+        } ?: 1
         val filterList = applyFilters(source.getFilterList(), request.filters)
         val result = source.getSearchManga(page, request.query, filterList)
         val hits = result.mangas.map { manga ->
@@ -220,8 +222,8 @@ class SourceOperations(private val pkg: ExtensionPackage, private val artifact: 
             url = str("url") ?: native.chapterId
             name = str("name") ?: native.title ?: native.chapterId
             (ctx?.get("date_upload") as? JsonPrimitive)?.longOrNull?.let { date_upload = it }
-            (ctx?.get("chapter_number") as? JsonPrimitive)?.floatOrNull?.let { chapter_number = it }
-                ?: native.chapterNumber?.let { chapter_number = it.toFloat() }
+            (ctx?.get("chapter_number") as? JsonPrimitive)?.floatOrNull?.takeIf { it.isFinite() }?.let { chapter_number = it }
+                ?: native.chapterNumber?.toFloat()?.takeIf { it.isFinite() }?.let { chapter_number = it }
             scanlator = str("scanlator") ?: native.scanlators.takeIf { it.isNotEmpty() }?.joinToString(", ")
             (ctx?.get("memo") as? JsonObject)?.let { memo = it }
         }
@@ -362,11 +364,12 @@ class SourceOperations(private val pkg: ExtensionPackage, private val artifact: 
     private fun SManga.withUrl(url: String): SManga = also { runCatching { this.url }.getOrNull() ?: run { this.url = url } }
 
     private fun toNativeChapter(chapter: SChapter, index: Int, http: HttpSource?): NativeChapter {
+        val finiteNumber = chapter.chapter_number.takeIf { it.isFinite() }
         val ctx = buildJsonObject {
             put("url", chapter.url)
             put("name", chapter.name)
             put("date_upload", chapter.date_upload)
-            put("chapter_number", decimal(chapter.chapter_number))
+            put("chapter_number", decimal(finiteNumber ?: -1f))
             put("scanlator", chapter.scanlator)
             put("memo", chapter.memo)
         }
@@ -375,7 +378,7 @@ class SourceOperations(private val pkg: ExtensionPackage, private val artifact: 
             sourceOrder = index,
             contextJson = ctx.toString(),
             title = chapter.name,
-            chapterNumber = chapter.chapter_number.takeIf { it >= 0f }?.let { BigDecimal(it.toString()).toDouble() },
+            chapterNumber = finiteNumber?.takeIf { it >= 0f }?.let { BigDecimal(it.toString()).toDouble() },
             volumeNumber = null,
             scanlators = splitNames(chapter.scanlator),
             language = null,
@@ -385,7 +388,7 @@ class SourceOperations(private val pkg: ExtensionPackage, private val artifact: 
     }
 
     companion object {
-        fun decimal(f: Float): JsonPrimitive = JsonPrimitive(BigDecimal(f.toString()))
+        fun decimal(f: Float): JsonPrimitive = JsonPrimitive(BigDecimal((if (f.isFinite()) f else -1f).toString()))
 
         fun splitNames(value: String?): List<String> =
             value?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct().orEmpty()

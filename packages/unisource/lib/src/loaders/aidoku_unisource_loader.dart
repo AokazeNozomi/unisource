@@ -3,9 +3,10 @@ import 'dart:typed_data';
 import 'package:aidoku_plugin_loader/aidoku_plugin_loader.dart' show RemoteSourceList, SourceEntry, SourceListManager;
 import 'package:aidoku_plugin_loader/source_adapter.dart' show AidokuSourceProvider;
 import 'package:http/http.dart' as http;
-import 'package:source_runtime/source_contracts.dart';
 import 'package:unisource/src/loaders/bytes_artifact.dart';
+import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Unified [UnisourceLoader] for Aidoku WASM (`.aix`) extension repositories.
 final class AidokuUnisourceLoader extends UnisourceLoader {
@@ -109,15 +110,16 @@ final class AidokuUnisourceLoader extends UnisourceLoader {
       effectiveSettings,
       cancel: cancel,
     );
-    return opened.map(
-      (SourcePackage package) => <UnisourceSession>[
+    return opened.map((SourcePackage package) {
+      final closer = PackageSessionCloser(package.sessions.length, package.close);
+      return <UnisourceSession>[
         for (final SourceSession session in package.sessions)
           SourceSessionAdapter(
             session,
             language: entry.languages.isEmpty ? null : entry.languages.first,
-            onClose: package.close,
+            onClose: closer.sessionClose(),
           ),
-      ],
-    );
+      ];
+    });
   }
 }

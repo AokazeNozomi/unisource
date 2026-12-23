@@ -31,7 +31,8 @@ Future<List<MVideo>> extractMp4Upload(
     final quality = resMatch == null ? 'Mp4upload' : '${resMatch.group(1)}p';
     final String label = '${prefix.isEmpty ? '' : '$prefix - '}$quality${suffix.isEmpty ? '' : ' $suffix'}'.trim();
     return <MVideo>[MVideo(videoUrl, label, videoUrl, headers: reqHeaders)];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

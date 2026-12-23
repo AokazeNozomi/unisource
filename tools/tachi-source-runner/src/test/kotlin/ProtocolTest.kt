@@ -114,4 +114,45 @@ class ProtocolTest {
             assertEquals(ErrorCode.STALE_REFERENCE, assertThrows<WorkerError> { h.details(pkg, forged) }.code)
         }
     }
+
+    @Test
+    fun `search rejects non-positive cursors and decimal handles non-finite chapter numbers`() {
+        assertEquals("-1.0", unisource.tachi.extensions.SourceOperations.decimal(Float.NaN).content)
+        assertEquals("-1.0", unisource.tachi.extensions.SourceOperations.decimal(Float.POSITIVE_INFINITY).content)
+        WorkerHarness(FakeSite().transport()).use { h ->
+            val pkg = h.loadFixture("a")
+            for (bad in listOf("0", "-1")) {
+                val payload = Wire.encode(
+                    unisource.tachi.protocol.SearchRequest(
+                        source = unisource.tachi.protocol.SourceIdentity("tachi", pkg.packageId, pkg.sources.first().sourceId, pkg.artifact),
+                        settingsRevision = pkg.revision,
+                        query = "x",
+                        cursor = bad,
+                    ),
+                )
+                val e = assertThrows<WorkerError> { h.client.call("search", pkg.packageId, payload) }
+                assertEquals(ErrorCode.STALE_REFERENCE, e.code, "cursor $bad")
+            }
+        }
+    }
+
+    @Test
+    fun `failed artifact prepare does not delete a pre-existing output file`() {
+        val dir = TestSupport.tempDir("preserve-output")
+        val input = java.io.File(dir, "input.apk").apply { writeText("tampered") }
+        val output = java.io.File(dir, "existing.jar").apply { writeText("keep-me") }
+        WorkerHarness().use { h ->
+            val payload = Wire.encode(
+                unisource.tachi.protocol.ArtifactPrepareRequest(
+                    artifact = unisource.tachi.protocol.ArtifactBinding("0".repeat(64), "apk", "1"),
+                    inputPath = input.absolutePath,
+                    outputPath = output.absolutePath,
+                    trustedSigners = listOf(TestSupport.FIXTURE_SIGNER),
+                ),
+            )
+            assertThrows<WorkerError> { h.client.call("artifact.prepare", "pkg.test", payload) }
+        }
+        assertTrue(output.exists(), "pre-existing output was deleted on verification failure")
+        assertEquals("keep-me", output.readText())
+    }
 }

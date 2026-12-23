@@ -51,7 +51,8 @@ Future<List<MVideo>> extractStreamlare(
       }
     }
     return videos;
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

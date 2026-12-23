@@ -18,7 +18,8 @@ Future<List<MVideo>> extractSibnet(MangayomiExtractorContext ctx, String url, St
     final headers = <String, String>{'Referer': url};
     final label = prefix.isEmpty ? 'Sibnet' : '$prefix - Sibnet';
     return <MVideo>[MVideo(videoUrl, label, videoUrl, headers: headers)];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

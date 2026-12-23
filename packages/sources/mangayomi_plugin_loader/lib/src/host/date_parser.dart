@@ -76,15 +76,16 @@ abstract final class MangayomiDateParser {
     final DateTime? iso = DateTime.tryParse(input);
     if (iso != null) return iso.toUtc().millisecondsSinceEpoch.toString();
 
-    // Relative time ("2 hours ago", "yesterday", "just now", etc.).
-    final DateTime? relative = _parseRelative(input, reference);
-    if (relative != null) return relative.millisecondsSinceEpoch.toString();
-
-    // Explicit source format first.
+    // Explicit source format before relative heuristics so strings matching
+    // the source's declared format are never hijacked by short unit letters.
     if (format.isNotEmpty) {
       final DateTime? parsed = _tryDateFormat(input, format, locale);
       if (parsed != null) return parsed.toUtc().millisecondsSinceEpoch.toString();
     }
+
+    // Relative time ("2 hours ago", "yesterday", "just now", etc.).
+    final DateTime? relative = _parseRelative(input, reference);
+    if (relative != null) return relative.millisecondsSinceEpoch.toString();
 
     // Common fallback formats.
     for (final candidate in <String>[..._numericFormats, ..._textualFormats]) {
@@ -121,30 +122,34 @@ abstract final class MangayomiDateParser {
     if (lower.contains('yesterday') || lower == 'ayer' || lower == 'hier') {
       return reference.subtract(const Duration(days: 1));
     }
-    final RegExpMatch? match = RegExp(r'(\d+)').firstMatch(lower);
-    if (match == null) return null;
-    final int amount = int.tryParse(match.group(1)!) ?? 0;
-    if (amount <= 0) return null;
-    if (RegExp(r'\b(sec|second|seconds|s|seg)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(seconds: amount));
+
+    int? matchAmount(RegExp pattern) {
+      final RegExpMatch? m = pattern.firstMatch(lower);
+      if (m == null) return null;
+      final int? n = int.tryParse(m.group(1)!);
+      return (n != null && n > 0) ? n : null;
     }
-    if (RegExp(r'\b(min|mins|minute|minutes|m)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(minutes: amount));
+
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:seconds?|secs?|seg|s)\b')) case final int n) {
+      return reference.subtract(Duration(seconds: n));
     }
-    if (RegExp(r'\b(hr|hrs|hour|hours|h|hora|horas|heure|heures)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(hours: amount));
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:minutes?|mins?|min|m)\b')) case final int n) {
+      return reference.subtract(Duration(minutes: n));
     }
-    if (RegExp(r'\b(day|days|d|dia|dias|día|días|jour|jours)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(days: amount));
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:hours?|hrs?|hr|horas?|heures?|h)\b')) case final int n) {
+      return reference.subtract(Duration(hours: n));
     }
-    if (RegExp(r'\b(week|weeks|wk|wks|w|semana|semanas|semaine|semaines)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(days: amount * 7));
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:days?|d[ií]as?|jours?|d)\b')) case final int n) {
+      return reference.subtract(Duration(days: n));
     }
-    if (RegExp(r'\b(month|months|mo|mos|mes|meses|mois)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(days: amount * 30));
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:weeks?|wks?|wk|semanas?|semaines?|w)\b')) case final int n) {
+      return reference.subtract(Duration(days: n * 7));
     }
-    if (RegExp(r'\b(year|years|yr|yrs|y|año|años|an|ans)\b').hasMatch(lower)) {
-      return reference.subtract(Duration(days: amount * 365));
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:months?|mos?|mo|mes(?:es)?|mois)\b')) case final int n) {
+      return reference.subtract(Duration(days: n * 30));
+    }
+    if (matchAmount(RegExp(r'\b(\d+)\s*(?:years?|yrs?|yr|a[ñn]os?|ans?|y)\b')) case final int n) {
+      return reference.subtract(Duration(days: n * 365));
     }
     return null;
   }

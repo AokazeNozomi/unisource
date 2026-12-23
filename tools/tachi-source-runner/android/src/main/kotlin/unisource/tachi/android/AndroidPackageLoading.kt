@@ -142,7 +142,9 @@ class ArtifactStagingArea(context: Context) {
                 out.fd.sync()
             }
             val actual = digest.digest().joinToString("") { "%02x".format(it) }
-            if (actual != expectedSha256) throw ArtifactException("staged copy digest $actual does not match $expectedSha256")
+            if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                throw ArtifactException("staged copy digest $actual does not match $expectedSha256")
+            }
             requireLoadable(target, expectedSha256)
             return target
         } catch (t: Throwable) {

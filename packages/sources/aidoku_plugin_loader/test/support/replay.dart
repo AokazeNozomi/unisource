@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:source_runtime_testing/capture.dart';
+import 'package:unisource_test/capture.dart';
 
 /// Replay client over `fixtures/source_captures/aidoku/<source>/`.
 ///

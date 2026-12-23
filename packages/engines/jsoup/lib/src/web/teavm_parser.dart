@@ -62,66 +62,41 @@ external void _jsImportScripts(JSString url);
 // -- Bridge function accessors --
 // TeaVM UMD module sets exports on `self` (the Worker global scope).
 
-int _callInt(String name, [List<JSAny?> args = const <JSAny?>[]]) {
+JSAny? _callJs(String name, [List<JSAny?> args = const <JSAny?>[]]) {
   final fn = globalContext.getProperty(name.toJS)! as JSFunction;
-  final JSAny? result = switch (args.length) {
+  return switch (args.length) {
     0 => fn.callAsFunction(),
     1 => fn.callAsFunction(null, args[0]),
     2 => fn.callAsFunction(null, args[0], args[1]),
     3 => fn.callAsFunction(null, args[0], args[1], args[2]),
     _ => throw ArgumentError('Too many arguments: ${args.length}'),
   };
+}
+
+int _callInt(String name, [List<JSAny?> args = const <JSAny?>[]]) {
+  final JSAny? result = _callJs(name, args);
   if (result.isUndefinedOrNull) return -1;
   return (result! as JSNumber).toDartInt;
 }
 
 String? _callString(String name, [List<JSAny?> args = const <JSAny?>[]]) {
-  final fn = globalContext.getProperty(name.toJS)! as JSFunction;
-  final JSAny? result = switch (args.length) {
-    0 => fn.callAsFunction(),
-    1 => fn.callAsFunction(null, args[0]),
-    2 => fn.callAsFunction(null, args[0], args[1]),
-    3 => fn.callAsFunction(null, args[0], args[1], args[2]),
-    _ => throw ArgumentError('Too many arguments: ${args.length}'),
-  };
+  final JSAny? result = _callJs(name, args);
   if (result.isUndefinedOrNull) return null;
   return (result! as JSString).toDart;
 }
 
 bool _callBool(String name, [List<JSAny?> args = const <JSAny?>[]]) {
-  final fn = globalContext.getProperty(name.toJS)! as JSFunction;
-  final JSAny? result = switch (args.length) {
-    0 => fn.callAsFunction(),
-    1 => fn.callAsFunction(null, args[0]),
-    2 => fn.callAsFunction(null, args[0], args[1]),
-    _ => throw ArgumentError('Too many arguments: ${args.length}'),
-  };
+  final JSAny? result = _callJs(name, args);
   if (result.isUndefinedOrNull) return false;
   return (result! as JSBoolean).toDart;
 }
 
 void _callVoid(String name, [List<JSAny?> args = const <JSAny?>[]]) {
-  final fn = globalContext.getProperty(name.toJS)! as JSFunction;
-  switch (args.length) {
-    case 0:
-      fn.callAsFunction();
-    case 1:
-      fn.callAsFunction(null, args[0]);
-    case 2:
-      fn.callAsFunction(null, args[0], args[1]);
-    case 3:
-      fn.callAsFunction(null, args[0], args[1], args[2]);
-    default:
-      throw ArgumentError('Too many arguments: ${args.length}');
-  }
+  _callJs(name, args);
 }
 
 List<int> _callIntArray(String name, List<JSAny?> args) {
-  final fn = globalContext.getProperty(name.toJS)! as JSFunction;
-  final JSAny? result = switch (args.length) {
-    1 => fn.callAsFunction(null, args[0]),
-    _ => throw ArgumentError('Expected 1 argument, got ${args.length}'),
-  };
+  final JSAny? result = _callJs(name, args);
   if (result.isUndefinedOrNull) return const <int>[];
   final arr = result! as JSArray<JSNumber>;
   return <int>[for (final JSNumber n in arr.toDart) n.toDartInt];

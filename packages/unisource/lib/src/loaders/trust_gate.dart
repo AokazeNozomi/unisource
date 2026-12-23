@@ -1,4 +1,4 @@
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Host-supplied trust policy deciding whether a signed or fingerprinted
 /// repository artifact may be admitted for `(ecosystem, trustKey, fingerprint)`.

@@ -30,7 +30,8 @@ Future<List<MVideo>> extractVoe(MangayomiExtractorContext ctx, String url, Strin
       return <MVideo>[MVideo(mp4, label, mp4)];
     }
     return const <MVideo>[];
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }

@@ -4,7 +4,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import unisource.tachi.protocol.ArtifactRewrite;
 import unisource.tachi.protocol.DeadlineTimer;
 import unisource.tachi.protocol.OperationGuard;
@@ -55,42 +54,63 @@ final class IosPlatform implements WorkerPlatform {
     private static final class JavaTimer implements DeadlineTimer {
         private final Thread thread;
         private final Runnable onExpire;
-        private final AtomicBoolean fired = new AtomicBoolean();
-        private ScheduledFuture<?> future;
+        private Span current;
 
         JavaTimer(Thread thread, Runnable onExpire) {
             this.thread = thread;
             this.onExpire = onExpire;
         }
 
-        private void trigger() {
-            if (!fired.compareAndSet(false, true)) return;
-            thread.interrupt();
-            onExpire.run();
+        private final class Span {
+            boolean disarmed;
+            boolean fired;
+            ScheduledFuture<?> future;
+
+            void run() {
+                synchronized (JavaTimer.this) {
+                    if (disarmed || fired) return;
+                    fired = true;
+                    // Interrupt while holding the monitor so once disarm() returns,
+                    // this span can never interrupt the thread during a later operation.
+                    thread.interrupt();
+                }
+                onExpire.run();
+            }
         }
 
         @Override
         public synchronized void arm(long ms) {
-            fired.set(false);
-            future = TIMERS.schedule(this::trigger, Math.max(0L, ms), TimeUnit.MILLISECONDS);
+            if (current != null) {
+                current.disarmed = true;
+                if (current.future != null) current.future.cancel(false);
+            }
+            Span s = new Span();
+            current = s;
+            s.future = TIMERS.schedule(s::run, Math.max(0L, ms), TimeUnit.MILLISECONDS);
         }
 
         @Override
         public synchronized boolean disarm() {
-            if (future != null) {
-                future.cancel(false);
-                future = null;
+            Span s = current;
+            if (s == null) return false;
+            current = null;
+            s.disarmed = true;
+            if (s.future != null) {
+                s.future.cancel(false);
+                s.future = null;
             }
-            return fired.get();
+            return s.fired;
         }
 
         @Override
         public synchronized void fireNow() {
-            if (future != null) {
-                future.cancel(false);
-                future = null;
+            Span s = current;
+            if (s == null || s.disarmed) return;
+            if (s.future != null) {
+                s.future.cancel(false);
+                s.future = null;
             }
-            TIMERS.execute(this::trigger);
+            TIMERS.execute(s::run);
         }
     }
 }

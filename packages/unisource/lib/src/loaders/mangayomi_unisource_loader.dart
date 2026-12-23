@@ -3,8 +3,9 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
-import 'package:source_runtime/source_runtime.dart';
+import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Unified [UnisourceLoader] for Mangayomi JS and Dart multi-content
 /// repositories (`manga`, `anime`, `novel`, `game`).
@@ -24,7 +25,7 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
     super.cache,
     super.settingsFor,
     super.onSettings,
-  }) {
+  }) : _gate = gate {
     _rawProvider = MangayomiSourceProvider(
       client: client,
       siteClient: siteClient,
@@ -41,6 +42,7 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
 
   final http.Client client;
   final List<MangayomiItemType> itemTypes;
+  final BackgroundGate? _gate;
   late final MangayomiSourceProvider _rawProvider;
   late final SourceProvider _openProvider;
 
@@ -63,7 +65,13 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
     final entries = <UnisourceCatalogEntry>[];
     for (final url in repositoryUrls) {
       if (cancel?.isCancelled ?? false) break;
-      final Uri uri = Uri.parse(url);
+      final Uri uri;
+      try {
+        uri = Uri.parse(url);
+      } on FormatException catch (e) {
+        onWarning?.call('Invalid Mangayomi catalog URL "$url": $e');
+        continue;
+      }
       for (final MangayomiItemType itemType in itemTypes) {
         if (cancel?.isCancelled ?? false) break;
         final SourceOutcome<MangayomiCatalog> catalog = await _rawProvider.fetchCatalog(
@@ -112,6 +120,9 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
     UnisourceCatalogEntry entry, {
     CancellationToken? cancel,
   }) async {
+    if (cancel?.isCancelled ?? false) {
+      return SourceFailed<Uint8List>(CancelledFailure(cancel!.reason ?? 'cancelled'));
+    }
     final MangayomiCatalogEntry? resolved = _resolveEntry(entry);
     if (resolved != null) return _rawProvider.downloadSource(resolved);
     final Object? rawUrl = entry.extra['sourceCodeUrl'];
@@ -160,13 +171,12 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
         admitted.lease.release();
         return SourceFailed<List<UnisourceSession>>(failure);
       case SourceSuccess<SourcePackage>(value: final SourcePackage package):
-        Future<void>? closing;
-        Future<void> closeAll() => closing ??= () async {
+        final closer = PackageSessionCloser(package.sessions.length, () async {
           await package.close();
           admitted.lease.release();
-        }();
+        });
         return SourceSuccess<List<UnisourceSession>>(<UnisourceSession>[
-          for (final SourceSession session in package.sessions) _adaptSession(entry, session, closeAll),
+          for (final SourceSession session in package.sessions) _adaptSession(entry, session, closer.sessionClose()),
         ]);
     }
   }
@@ -176,17 +186,26 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
     SourceSession session,
     Future<void> Function() onClose,
   ) {
-    final ContentKind kind = session is MangayomiSourceSession
-        ? contentKindFor(session.itemType)
+    final SourceSession unwrapped = BackgroundGate.unwrapSession(session);
+    final ContentKind kind = unwrapped is MangayomiSourceSession
+        ? contentKindFor(unwrapped.itemType)
         : (entry.contentKinds.isEmpty ? ContentKind.manga : entry.contentKinds.first);
     return SourceSessionAdapter(
       session,
       contentKinds: <ContentKind>{kind},
       language: entry.languages.isEmpty ? null : entry.languages.first,
       onClose: onClose,
-      unitContentFetcher: session is MangayomiSourceSession
-          ? (ItemRef item, ContentUnit unit, {CancellationToken? cancel}) =>
-                _fetchMangayomiUnitContent(session, item, unit, cancel: cancel)
+      unitContentFetcher: unwrapped is MangayomiSourceSession
+          ? (ItemRef item, ContentUnit unit, {CancellationToken? cancel}) {
+              final BackgroundGate? gate = _gate;
+              if (gate != null) {
+                return gate.run(
+                  cancel,
+                  (CancellationToken c) => _fetchMangayomiUnitContent(unwrapped, item, unit, cancel: c),
+                );
+              }
+              return _fetchMangayomiUnitContent(unwrapped, item, unit, cancel: cancel);
+            }
           : null,
     );
   }

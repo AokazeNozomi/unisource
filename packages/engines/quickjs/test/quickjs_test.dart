@@ -257,6 +257,98 @@ void main() {
       check(() => runtime.memoryLimit = 0).throws<ArgumentError>();
       check(() => runtime.maxStackSize = -1).throws<ArgumentError>();
     });
+
+    test('throwing object with looping getter is bounded by exception-describe deadline', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      final int start = QuickJs.nowNanoseconds();
+      check(
+        () => context.eval('throw { get message() { for (;;) {} } };'),
+      ).throws<JsException>();
+      final int elapsedMs = (QuickJs.nowNanoseconds() - start) ~/ 1000000;
+      check(elapsedMs).isLessThan(2000);
+      // Runtime remains usable afterwards without a spurious sticky interrupt.
+      check(runtime.interruptReason).equals(JsInterruptReason.none);
+      check(context.eval('1 + 2').toDartString()).equals('3');
+    });
+
+    test('throwing object with allocating getter stays within memory limit', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      final int limit = runtime.allocatedBytes + 2 * 1024 * 1024;
+      runtime.memoryLimit = limit;
+      check(
+        () => context.eval(
+          'throw { get message() { const a = []; for (;;) a.push(new Array(1000).fill(1)); } };',
+        ),
+      ).throws<JsException>();
+      check(runtime.peakAllocatedBytes).isLessOrEqual(limit);
+    });
+
+    test('uncatchable deadline interrupt across host callback cannot be caught by JS', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      context.global.setProperty(
+        'spinInHost',
+        context.newHostFunction('spinInHost', (JsContext c, JsValue self, List<JsValue> args) {
+          c.eval('for (;;) {}').dispose();
+          return null;
+        }),
+      );
+      runtime.deadlineNanoseconds = QuickJs.nowNanoseconds() + 30 * 1000 * 1000;
+      check(
+          () => context.eval('try { spinInHost(); "no" } catch (e) { "caught: " + e }'),
+        ).throws<JsException>()
+        ..has((JsException e) => e.kind, 'kind').equals(JsErrorKind.interrupted)
+        ..has((JsException e) => e.interruptReason, 'interruptReason').equals(JsInterruptReason.deadline);
+    });
+
+    test('uncatchable OOM across host callback cannot be caught by JS', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      context.global.setProperty(
+        'oomInHost',
+        context.newHostFunction('oomInHost', (JsContext c, JsValue self, List<JsValue> args) {
+          c.eval('const a = []; for (;;) a.push(new Array(1000).fill(1));').dispose();
+          return null;
+        }),
+      );
+      runtime.memoryLimit = runtime.allocatedBytes + 2 * 1024 * 1024;
+      check(
+        () => context.eval('try { oomInHost(); "no" } catch (e) { "caught: " + e }'),
+      ).throws<JsException>().has((JsException e) => e.kind, 'kind').equals(JsErrorKind.outOfMemory);
+      check(runtime.memoryLimitHit).isTrue();
+    });
+
+    test('setProperty and setIndex validate context and receiver before detaching value', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext ctxA = runtime.newContext();
+      final JsContext ctxB = runtime.newContext();
+
+      final JsValue objA = ctxA.object();
+      final JsValue arrA = ctxA.array();
+      final JsValue valB = ctxB.string('still-alive');
+
+      check(() => objA.setProperty('k', valB)).throws<ArgumentError>();
+      check(valB.isDisposed).isFalse();
+      check(valB.toDartString()).equals('still-alive');
+
+      check(() => arrA.setIndex(0, valB)).throws<ArgumentError>();
+      check(valB.isDisposed).isFalse();
+      check(valB.toDartString()).equals('still-alive');
+
+      // Also verify disposed receiver does not detach value.
+      final JsValue valA = ctxA.string('owned');
+      objA.dispose();
+      check(() => objA.setProperty('k', valA)).throws<StateError>();
+      check(valA.isDisposed).isFalse();
+      check(valA.toDartString()).equals('owned');
+    });
   });
 }
 

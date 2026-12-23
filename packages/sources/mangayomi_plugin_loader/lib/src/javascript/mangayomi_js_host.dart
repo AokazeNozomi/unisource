@@ -16,7 +16,7 @@ import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_source.dart';
 import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
 import 'package:quickjs/quickjs.dart';
-import 'package:source_runtime/source_contracts.dart';
+import 'package:unisource_api/unisource_api.dart';
 
 /// Host-isolate asynchronous bridge functions called from [MangayomiJsHost].
 final class MangayomiJsBridgeCallbacks {

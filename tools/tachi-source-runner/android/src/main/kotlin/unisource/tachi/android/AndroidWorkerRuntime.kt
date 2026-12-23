@@ -51,7 +51,11 @@ object AndroidWorkerRuntime {
         val notes: Map<String, String>,
         /** Bound of an interactive challenge, or null when challenges are not shown (unattended). */
         val challengeTimeoutMs: Long?,
-    )
+    ) : AutoCloseable {
+        override fun close() {
+            (options.transport as? AutoCloseable)?.close()
+        }
+    }
 
     fun start(context: Context, runtime: AndroidPackageRuntime, args: List<String>, input: InputStream, output: OutputStream): Started {
         val replay = ArrayList<String>()
@@ -81,23 +85,28 @@ object AndroidWorkerRuntime {
         if (needsDebug && hooks == null) throw IllegalArgumentException("replay and offline browser modes exist only in debug builds")
         val notes = LinkedHashMap<String, String>()
         val transport = if (replay.isEmpty()) HostTransport.LIVE else hooks!!.replayTransport(context, replay, challenge)
-        if (offlineBrowser) notes["browserNetwork"] = hooks!!.blockBrowserNetwork(context)
-        runtime.notes.putAll(notes)
-        val sizing = SizingReport.resolve(limits) ?: throw IllegalStateException("no committed Android sizing rule and --limit does not set every limit")
-        val root = File(context.noBackupFilesDir, "source_runtime/state").apply {
-            deleteRecursively()
-            mkdirs()
+        try {
+            if (offlineBrowser) notes["browserNetwork"] = hooks!!.blockBrowserNetwork(context)
+            runtime.notes.putAll(notes)
+            val sizing = SizingReport.resolve(limits) ?: throw IllegalStateException("no committed Android sizing rule and --limit does not set every limit")
+            val root = File(context.noBackupFilesDir, "source_runtime/state").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val options = WorkerOptions(
+                sizing = sizing,
+                transport = transport,
+                networkMode = if (replay.isEmpty()) "live" else "replay",
+                stateRoot = root,
+                // Tachi's WebViews are real ones in this process; the worker sends no host.browser.* requests.
+                browser = false,
+                // Its own process: the supervisor owns its deadlines, and original DEX is loaded as verified.
+                platform = ProcessPlatform("android", android.os.Process.myPid().toLong()),
+            )
+            return Started(Worker(input, output, options, runtime), options, notes, challengeTimeoutMs)
+        } catch (t: Throwable) {
+            runCatching { (transport as? AutoCloseable)?.close() }
+            throw t
         }
-        val options = WorkerOptions(
-            sizing = sizing,
-            transport = transport,
-            networkMode = if (replay.isEmpty()) "live" else "replay",
-            stateRoot = root,
-            // Tachi's WebViews are real ones in this process; the worker sends no host.browser.* requests.
-            browser = false,
-            // Its own process: the supervisor owns its deadlines, and original DEX is loaded as verified.
-            platform = ProcessPlatform("android", android.os.Process.myPid().toLong()),
-        )
-        return Started(Worker(input, output, options, runtime), options, notes, challengeTimeoutMs)
     }
 }

@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:source_runtime/source_runtime.dart';
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
+import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 /// Host-supplied Tachiyomi / Mihon / Aniyomi runtime factory (desktop JVM
 /// worker, Android isolated service, or embedded iOS VM).
@@ -138,16 +139,17 @@ final class TachiUnisourceLoader extends UnisourceLoader {
       (TachiRuntime tachi) => tachi
           .prepare(admitted.listing, admitted.choice, trust: admitted.trust, bytes: bytes)
           .andThen((TachiPreparedArtifact artifact) => tachi.openPackage(artifact, settings, cancel: cancel))
-          .andThen(
-            (SourcePackage package) async => SourceSuccess<List<UnisourceSession>>(<UnisourceSession>[
+          .andThen((SourcePackage package) async {
+            final closer = PackageSessionCloser(package.sessions.length, package.close);
+            return SourceSuccess<List<UnisourceSession>>(<UnisourceSession>[
               for (final SourceSession session in package.sessions)
                 SourceSessionAdapter(
                   session,
                   language: session is TachiSourceSession ? session.language : null,
-                  onClose: package.close,
+                  onClose: closer.sessionClose(),
                 ),
-            ]),
-          ),
+            ]);
+          }),
     );
   }
 

@@ -1,6 +1,7 @@
 name: app_lints
-description: A new Flutter package project.
+description: Shared strict Dart and Flutter lint configuration for the unisource workspace.
 version: 1.0.0
+publish_to: none
 
 environment:
   sdk: ^3.14.0

@@ -6,8 +6,8 @@ import 'dart:async';
 
 import 'package:checks/checks.dart';
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
-import 'package:source_runtime/source_runtime.dart';
 import 'package:test/scaffolding.dart';
+import 'package:unisource_runner/unisource_runner.dart';
 
 import 'runtime/test_support.dart';
 import 'support/in_app_support.dart';

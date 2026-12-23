@@ -31,7 +31,8 @@ Future<List<MVideo>> extractStreamWish(MangayomiExtractorContext ctx, String url
       'Origin': '${uri.scheme}://${uri.host}',
     };
     return await ctx.extractHlsVariants(m3u8, prefix: prefix.isEmpty ? 'StreamWish' : prefix, headers: headers);
-  } on Object {
+  } on Object catch (e) {
+    if (shouldRethrowExtractorError(e, cancel: ctx.cancel)) rethrow;
     return const <MVideo>[];
   }
 }
