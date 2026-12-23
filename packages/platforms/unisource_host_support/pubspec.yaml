@@ -43,6 +43,6 @@ dependencies:
 dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
-  checks: ^0.3.0
+  checks: ^0.4.0
   flutter_test:
     sdk: flutter
