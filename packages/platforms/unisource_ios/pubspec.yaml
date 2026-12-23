@@ -19,11 +19,11 @@ platforms:
 dependencies:
   aidoku_plugin_loader:
     path: ../../sources/aidoku_plugin_loader
-  code_assets: ^1.0.0
+  code_assets: ^2.2.0
   ffi: ^2.2.0
   flutter:
     sdk: flutter
-  hooks: ^1.0.0
+  hooks: ^2.2.0
   meta: ^1.16.0
   path: ^1.9.0
   tachi_plugin_loader:
@@ -39,7 +39,7 @@ dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
   checks: ^0.3.0
-  ffigen: ^20.1.1
+  ffigen: ^23.0.0
   flutter_test:
     sdk: flutter
   logging: ^1.2.0
