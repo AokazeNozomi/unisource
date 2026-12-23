@@ -18,7 +18,7 @@ platforms:
   windows:
 
 dependencies:
-  checks: ^0.3.0
+  checks: ^0.4.0
   crypto: ^3.0.8
   http: ^1.2.0
   meta: ^1.12.0

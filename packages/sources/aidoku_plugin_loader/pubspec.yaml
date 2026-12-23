@@ -31,7 +31,7 @@ dependencies:
 dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
-  checks: ^0.3.0
+  checks: ^0.4.0
   unisource_runner:
     path: ../../unisource_runner
   unisource_test:
