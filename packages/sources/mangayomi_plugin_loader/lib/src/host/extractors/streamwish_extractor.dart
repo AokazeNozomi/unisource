@@ -20,10 +20,16 @@ Future<List<MVideo>> extractStreamWish(MangayomiExtractorContext ctx, String url
         }
       }
     }
-    final RegExpMatch? match = RegExp(r'''file\s*:\s*["'](https?://[^"']+\.m3u8[^"']*)["']''').firstMatch(script);
+    String? matchedM3u8;
+    for (final RegExpMatch match in RegExp(r'''file\s*:\s*["'](https?://[^"']+)["']''').allMatches(script)) {
+      final String candidate = match.group(1)!;
+      if (candidate.contains('.m3u8')) {
+        matchedM3u8 = candidate;
+        break;
+      }
+    }
     final String m3u8 =
-        match?.group(1) ??
-        MangayomiTextHelpers.substringBefore(MangayomiTextHelpers.substringAfter(script, 'file:"'), '"');
+        matchedM3u8 ?? MangayomiTextHelpers.substringBefore(MangayomiTextHelpers.substringAfter(script, 'file:"'), '"');
     if (!m3u8.startsWith('http')) return const <MVideo>[];
     final Uri uri = Uri.parse(url);
     final headers = <String, String>{

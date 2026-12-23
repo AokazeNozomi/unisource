@@ -3,6 +3,9 @@ import 'dart:ffi';
 import 'package:ffi/ffi.dart';
 import 'package:quickjs/src/quickjs_api.dart';
 import 'package:quickjs/src/quickjs_bindings_generated.dart' as b;
+import 'package:quickjs/src/quickjs_value_codec.dart';
+
+const int _exceptionDescribeBudgetCap = 1024 * 1024;
 
 /// Engine and device information from the vendored build.
 abstract final class QuickJs {
@@ -159,26 +162,54 @@ final class JsException implements Exception {
     required JsInterruptReason interruptReason,
     required bool uncatchable,
     bool memoryLimitHit = false,
+    bool deadlineExpired = false,
   }) {
+    if (uncatchable && interruptReason != JsInterruptReason.none) {
+      return JsException(
+        name: 'InternalError',
+        message: 'interrupted',
+        kind: JsErrorKind.interrupted,
+        interruptReason: interruptReason,
+        isUncatchable: true,
+      );
+    }
+
     var name = 'Error';
     String message;
     String? stack;
-    try {
-      if (error.kind == JsValueKind.error || error.kind == JsValueKind.object) {
-        final Object? described = context.toDart(error, maxDepth: 1);
-        if (described is Map<String, Object?>) {
-          name = described['name'] as String? ?? name;
-          message = described['message']?.toString() ?? '';
-          stack = described['stack'] as String?;
-        } else {
+    final JsValueKind valueKind = error.kind;
+    if (deadlineExpired) {
+      // Never invoke JS getters or `toString()` on objects after the caller's
+      // deadline has already expired.
+      if (valueKind == JsValueKind.string ||
+          valueKind == JsValueKind.integer ||
+          valueKind == JsValueKind.float ||
+          valueKind == JsValueKind.boolean ||
+          valueKind == JsValueKind.nullValue ||
+          valueKind == JsValueKind.undefined) {
+        name = 'Thrown';
+        try {
           message = error.toDartString();
+        } on Object catch (e) {
+          message = '<exception could not be described: $e>';
         }
       } else {
-        name = 'Thrown';
-        message = error.toDartString();
+        message = '<exception could not be described: deadline expired>';
       }
-    } on Object catch (e) {
-      message = '<exception could not be described: $e>';
+    } else {
+      try {
+        if (valueKind == JsValueKind.error || valueKind == JsValueKind.object) {
+          final budget = JsConversionBudget(context.runtime.memoryLimit ?? _exceptionDescribeBudgetCap);
+          name = _readExceptionProperty(error, 'name', budget) ?? name;
+          message = _readExceptionProperty(error, 'message', budget) ?? '';
+          stack = _readExceptionProperty(error, 'stack', budget);
+        } else {
+          name = 'Thrown';
+          message = error.toDartString();
+        }
+      } on Object catch (e) {
+        message = '<exception could not be described: $e>';
+      }
     }
     final JsErrorKind kind = switch ((name, message)) {
       _ when uncatchable && interruptReason != JsInterruptReason.none => JsErrorKind.interrupted,
@@ -197,6 +228,15 @@ final class JsException implements Exception {
       interruptReason: interruptReason,
       isUncatchable: uncatchable,
     );
+  }
+
+  static String? _readExceptionProperty(JsValue error, String property, JsConversionBudget budget) {
+    return QuickJsValueCodec.withDisposed(error.getProperty(property), (JsValue v) {
+      if (v.kind == JsValueKind.undefined || v.kind == JsValueKind.nullValue) return null;
+      final String s = v.toDartString();
+      budget.spend(s.length);
+      return s;
+    });
   }
 
   final String name;

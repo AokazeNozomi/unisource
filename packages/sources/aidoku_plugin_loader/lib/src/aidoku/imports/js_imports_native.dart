@@ -6,6 +6,8 @@ import 'package:quickjs/quickjs.dart';
 
 const int _aidokuJsMemoryLimitBytes = 32 * 1024 * 1024;
 const Duration _aidokuJsEvalTimeout = Duration(seconds: 5);
+const int _aidokuJsMaxPendingTimers = 128;
+const int _aidokuJsMaxTimerDelayMs = 30000;
 
 /// `js` module host imports — native implementation using the vendored
 /// QuickJS-ng package.
@@ -194,10 +196,19 @@ Map<Timer, JsValue> _installSetTimeout(JsRuntime runtime, JsContext context, Imp
         if (args.isEmpty || args.first.kind != JsValueKind.function) {
           throw ArgumentError('not a function');
         }
-        final int delay = args.length > 1 ? args[1].toDouble().toInt() : 0;
+        if (pendingTimers.length >= _aidokuJsMaxPendingTimers) {
+          throw RangeError('Too many pending timers (limit $_aidokuJsMaxPendingTimers)');
+        }
+        var delay = 0;
+        if (args.length > 1) {
+          final double rawDelay = args[1].toDouble();
+          if (rawDelay.isFinite && rawDelay > 0) {
+            delay = rawDelay >= _aidokuJsMaxTimerDelayMs ? _aidokuJsMaxTimerDelayMs : rawDelay.toInt();
+          }
+        }
         final JsValue callback = args.first.dup();
         late final Timer timer;
-        timer = Timer(Duration(milliseconds: delay < 0 ? 0 : delay), () {
+        timer = Timer(Duration(milliseconds: delay), () {
           pendingTimers.remove(timer);
           if (c.isDisposed) {
             callback.dispose();

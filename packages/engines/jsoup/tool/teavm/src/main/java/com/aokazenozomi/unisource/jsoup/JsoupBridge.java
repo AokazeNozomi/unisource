@@ -516,7 +516,8 @@ public class JsoupBridge {
 
     @JSExport
     public static void disposeAll() {
-        store.clear();
-        nextHandle = 1;
+        // Kept as a no-op for JS ABI compatibility: the handle store is shared
+        // across parser instances in the worker, so disposing one instance must
+        // not wipe handles owned by others or reset nextHandle.
     }
 }

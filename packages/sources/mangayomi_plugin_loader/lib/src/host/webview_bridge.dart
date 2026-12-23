@@ -4,6 +4,41 @@ import 'dart:convert';
 import 'package:js_source_runtime/js_source_runtime.dart';
 import 'package:unisource_api/unisource_api.dart';
 
+/// Minimum allowed timeout for `evaluateJavascriptViaWebview`.
+const Duration minWebViewTimeout = Duration(seconds: 1);
+
+/// Maximum allowed timeout for `evaluateJavascriptViaWebview`.
+const Duration maxWebViewTimeout = Duration(seconds: 60);
+
+/// Default timeout (in seconds) when `evaluateJavascriptViaWebview` receives
+/// a missing or non-finite duration.
+const int defaultWebViewTimeoutSeconds = 30;
+
+/// Validates finiteness and clamps a source-supplied WebView timeout (seconds)
+/// into `[1, 60]`.
+int clampWebViewTimeoutSeconds(Object? raw, {int fallback = defaultWebViewTimeoutSeconds}) {
+  final int safeFallback = fallback.clamp(minWebViewTimeout.inSeconds, maxWebViewTimeout.inSeconds);
+  if (raw is! num) return safeFallback;
+  if (raw.isNaN) return safeFallback;
+  if (raw == double.infinity) return maxWebViewTimeout.inSeconds;
+  if (raw == double.negativeInfinity) return minWebViewTimeout.inSeconds;
+  if (raw <= minWebViewTimeout.inSeconds) return minWebViewTimeout.inSeconds;
+  if (raw >= maxWebViewTimeout.inSeconds) return maxWebViewTimeout.inSeconds;
+  return raw.toInt().clamp(minWebViewTimeout.inSeconds, maxWebViewTimeout.inSeconds);
+}
+
+/// Clamps [requested] into `[minWebViewTimeout, ceiling]`, where `ceiling` is
+/// capped by both [maxWebViewTimeout] and [interactionTimeout] (when set).
+Duration clampWebViewTimeout(Duration requested, {Duration? interactionTimeout}) {
+  Duration ceiling = maxWebViewTimeout;
+  if (interactionTimeout != null && interactionTimeout > Duration.zero && interactionTimeout < ceiling) {
+    ceiling = interactionTimeout;
+  }
+  if (requested < minWebViewTimeout) return minWebViewTimeout;
+  if (requested > ceiling) return ceiling;
+  return requested;
+}
+
 /// Runs Mangayomi's `evaluateJavascriptViaWebview(url, headers, scripts, time)`
 /// and Cloudflare challenge resolution over a [BrowserPort].
 final class MangayomiHostBrowser {
@@ -34,6 +69,7 @@ final class MangayomiHostBrowser {
           headers: headers,
           scripts: scripts,
           timeout: timeout,
+          interactionTimeout: interactionTimeout,
           cancel: cancel,
         ),
     solveCloudflare:
@@ -82,8 +118,10 @@ final class MangayomiHostBrowser {
     required Map<String, String> headers,
     required List<String> scripts,
     required Duration timeout,
+    required Duration? interactionTimeout,
     required CancellationToken cancel,
   }) async {
+    final Duration effectiveTimeout = clampWebViewTimeout(timeout, interactionTimeout: interactionTimeout);
     final Uri? target = Uri.tryParse(url);
     if (target == null || !BrowserUrlPolicy.isNavigable(target) || BrowserUrlPolicy.isAboutBlank(target)) {
       throw BrowserStepException(
@@ -112,9 +150,9 @@ final class MangayomiHostBrowser {
       }
 
       return await run().timeout(
-        timeout,
+        effectiveTimeout,
         onTimeout: () => throw BrowserStepException(
-          TimeoutFailure('evaluateJavascriptViaWebview timed out after ${timeout.inMilliseconds} ms'),
+          TimeoutFailure('evaluateJavascriptViaWebview timed out after ${effectiveTimeout.inMilliseconds} ms'),
         ),
       );
     } finally {

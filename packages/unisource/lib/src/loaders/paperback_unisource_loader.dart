@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
+import 'package:unisource/src/loaders/bounded_http.dart';
 import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
 import 'package:unisource_runner/unisource_runner.dart';
@@ -19,13 +20,20 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
     BackgroundGate? gate,
     void Function(String line)? onLog,
     UnisourceTrustGate trust = const AllowAllTrustGate(),
+    this.maxDownloadBytes = defaultMaxDownloadBytes,
+    this.downloadTimeout = defaultDownloadTimeout,
     super.cache,
     super.settingsFor,
     super.onSettings,
-  }) {
+  }) : assert(maxDownloadBytes > 0, 'maxDownloadBytes must be positive') {
+    final boundedClient = BoundedHttpClient(
+      client,
+      maxBytes: maxDownloadBytes,
+      timeout: downloadTimeout,
+    );
     _rawProvider = PaperbackSourceProvider(
-      client: client,
-      siteClient: siteClient,
+      client: boundedClient,
+      siteClient: siteClient ?? client,
       cache: artifacts,
       browserPort: browserPort,
       interactionTimeout: interactionTimeout,
@@ -37,6 +45,8 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
   }
 
   final http.Client client;
+  final int maxDownloadBytes;
+  final Duration downloadTimeout;
   late final PaperbackSourceProvider _rawProvider;
   late final SourceProvider _openProvider;
 
@@ -57,6 +67,10 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
         uri = Uri.parse(url);
       } on FormatException catch (e) {
         onWarning?.call('Invalid Paperback repository URL "$url": $e');
+        continue;
+      }
+      if (!isAllowedHttpUri(uri)) {
+        onWarning?.call('Disallowed Paperback repository URL "$url": only http and https URLs with a host are allowed');
         continue;
       }
       final SourceOutcome<PaperbackCatalog> catalog = await _rawProvider.fetchCatalog(uri, cancel: cancel);
@@ -111,7 +125,19 @@ final class PaperbackUnisourceLoader extends UnisourceLoader {
     if (cancel?.isCancelled ?? false) {
       return SourceFailed<Uint8List>(CancelledFailure(cancel!.reason ?? 'cancelled'));
     }
-    return _rawProvider.downloadBundle(_fromCatalogEntry(entry));
+    final Uri bundleUrl;
+    try {
+      bundleUrl = _fromCatalogEntry(entry).bundleUrl;
+    } on FormatException catch (e) {
+      return SourceFailed<Uint8List>(SourceErrorFailure('Invalid Paperback bundle URL: $e'));
+    }
+    return boundedHttpGet(
+      bundleUrl,
+      client: client,
+      maxBytes: maxDownloadBytes,
+      timeout: downloadTimeout,
+      cancel: cancel,
+    );
   }
 
   @override

@@ -118,6 +118,107 @@ void main() {
             e.has((JsRuntimeException x) => x.reason, 'reason').equals(JsFailureReason.sourceError),
       );
     });
+
+    test('PromiseBridge caps concurrent pending host calls at maxPendingHostCalls', () async {
+      final rt = SourceJsRuntime(
+        limits: JsRuntimeLimits.defaults(operationDeadline: const Duration(seconds: 2)),
+        name: 'test-js',
+      );
+      addTearDown(rt.dispose);
+
+      final completers = <Completer<Object?>>[];
+      rt.bridge.registerAsync('hold', (List<Object?> _) {
+        final c = Completer<Object?>();
+        completers.add(c);
+        return c.future;
+      });
+
+      const int limit = PromiseBridge.defaultMaxPendingHostCalls;
+      final Object? rejectedCount = await rt.evaluate('''
+        (async () => {
+          const promises = [];
+          for (let i = 0; i < ${limit + 10}; i++) {
+            promises.push(hold());
+          }
+          // Excess calls reject immediately with [resource-limit].
+          let rejected = 0;
+          for (let i = $limit; i < promises.length; i++) {
+            try {
+              await promises[i];
+            } catch (e) {
+              if (String(e && e.message).includes('[resource-limit]')) rejected++;
+            }
+          }
+          return rejected;
+        })()
+      ''');
+      check(rejectedCount).equals(10);
+      check(completers.length).equals(limit);
+      for (final c in completers) {
+        c.complete(null);
+      }
+    });
+
+    test('PromiseBridge._complete enforces operation deadline on Object.prototype.then infinite-loop getter', () async {
+      final rt = SourceJsRuntime(
+        limits: JsRuntimeLimits.defaults(operationDeadline: const Duration(milliseconds: 200)),
+        name: 'test-then-loop',
+      );
+      addTearDown(rt.dispose);
+
+      rt.bridge.registerAsync('getObj', (List<Object?> _) async {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        return <String, Object?>{'ok': true};
+      });
+
+      final sw = Stopwatch()..start();
+      await check(
+        rt.evaluate('''
+          (async () => {
+            Object.defineProperty(Object.prototype, 'then', {
+              configurable: true,
+              get() { while (true) {} },
+            });
+            return await getObj();
+          })()
+        '''),
+      ).throws<JsRuntimeException>(
+        (Subject<JsRuntimeException> e) =>
+            e.has((JsRuntimeException x) => x.reason, 'reason').equals(JsFailureReason.deadline),
+      );
+      sw.stop();
+      check(sw.elapsedMilliseconds).isLessThan(2000);
+    });
+
+    test(
+      'SourceJsRuntime.rejectionFailure enforces operation deadline on infinite-loop message/details/toString getters',
+      () async {
+        for (final snippet in const <String>[
+          // Infinite loop in enumerable `message` getter read during context.toDart(reason)
+          'Promise.reject({ get message() { while (true) {} } })',
+          // Infinite loop in `details` getter on an Error instance
+          '(() => { const e = new Error("boom"); Object.defineProperty(e, "details", { get() { while (true) {} } }); return Promise.reject(e); })()',
+          // Infinite loop in `toString` invoked when toDart fails or falls through
+          '(() => { const o = Object.create(null); o.toString = () => { while (true) {} }; return Promise.reject(o); })()',
+        ]) {
+          final rt = SourceJsRuntime(
+            limits: JsRuntimeLimits.defaults(operationDeadline: const Duration(milliseconds: 200)),
+            name: 'test-reject-loop',
+          );
+          final sw = Stopwatch()..start();
+          try {
+            await check(rt.evaluate(snippet)).throws<JsRuntimeException>(
+              (Subject<JsRuntimeException> e) =>
+                  e.has((JsRuntimeException x) => x.reason, 'reason').equals(JsFailureReason.deadline),
+            );
+          } finally {
+            rt.dispose();
+          }
+          sw.stop();
+          check(sw.elapsedMilliseconds).isLessThan(2000);
+        }
+      },
+    );
   });
 
   group('CloudflareChallengeSolver', () {

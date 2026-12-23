@@ -7,7 +7,9 @@ import 'package:paperback_plugin_loader/src/admission.dart';
 import 'package:paperback_plugin_loader/src/catalog.dart';
 import 'package:paperback_plugin_loader/src/host/network.dart';
 import 'package:paperback_plugin_loader/src/paperback_runtime.dart';
+import 'package:paperback_plugin_loader/src/runtime/bounded_body.dart';
 import 'package:paperback_plugin_loader/src/runtime/paperback_isolate.dart';
+import 'package:paperback_plugin_loader/src/runtime/promise_bridge.dart';
 import 'package:paperback_plugin_loader/src/runtime/runtime_limits.dart';
 import 'package:unisource_runner/unisource_runner.dart';
 
@@ -47,11 +49,61 @@ final class PaperbackSourceProvider implements SourceProvider {
   final Duration cloudflareAutoSolveWait;
   final void Function(String line)? onLog;
 
+  /// Maximum bytes downloaded for a single catalog or bundle file (64 MiB).
+  static const int maxDownloadBytes = 64 * 1024 * 1024;
+
   final Map<String, PaperbackCatalogEntry> _admitted = <String, PaperbackCatalogEntry>{};
   final Map<String, PaperbackCatalogEntry> _entries = <String, PaperbackCatalogEntry>{};
 
   @override
   String get ecosystem => 'paperback';
+
+  Future<({int statusCode, Uint8List bodyBytes})?> _getBounded(
+    Uri url, {
+    CancellationToken? cancel,
+    int maxBytes = maxDownloadBytes,
+  }) async {
+    if (cancel != null && cancel.isCancelled) return null;
+    if ((url.scheme != 'http' && url.scheme != 'https') || !url.hasAuthority || url.host.isEmpty) {
+      throw HostCallError(
+        '[capability-unavailable] Only http and https URLs are allowed',
+        details: <String, Object?>{'url': url.toString()},
+      );
+    }
+    final elapsed = Stopwatch()..start();
+    final Future<http.StreamedResponse> req = client.send(http.Request('GET', url)).timeout(hostRequestTimeout);
+    final http.StreamedResponse? streamed;
+    if (cancel == null) {
+      streamed = await req;
+    } else {
+      streamed = await Future.any<http.StreamedResponse?>(<Future<http.StreamedResponse?>>[
+        req,
+        cancel.whenCancelled.then((_) => null),
+      ]);
+      if (cancel.isCancelled || streamed == null) {
+        unawaited(
+          req.then(
+            (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
+            onError: (Object _, StackTrace _) {},
+          ),
+        );
+        return null;
+      }
+    }
+    if (streamed.statusCode != 200) {
+      await streamed.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel();
+      return (statusCode: streamed.statusCode, bodyBytes: Uint8List(0));
+    }
+    final Duration remaining = hostRequestTimeout - elapsed.elapsed;
+    final Uint8List bodyBytes = await readBoundedBody(
+      streamed,
+      maxBytes,
+      url: url.toString(),
+      timeout: remaining <= Duration.zero ? Duration.zero : remaining,
+      cancel: cancel,
+    );
+    return (statusCode: streamed.statusCode, bodyBytes: bodyBytes);
+  }
 
   /// Fetches and parses [repository]'s catalog.
   Future<SourceOutcome<PaperbackCatalog>> fetchCatalog(Uri repository, {CancellationToken? cancel}) async {
@@ -60,18 +112,11 @@ final class PaperbackSourceProvider implements SourceProvider {
     }
     final Uri url = PaperbackCatalog.catalogUrl(repository);
     try {
-      final Future<http.Response> req = client.get(url);
-      final http.Response? response = cancel == null
-          ? await req
-          : await Future.any<http.Response?>(<Future<http.Response?>>[
-              req,
-              cancel.whenCancelled.then((_) => null),
-            ]);
-      if (cancel != null && (cancel.isCancelled || response == null)) {
-        unawaited(req.then((_) {}, onError: (Object _, StackTrace _) {}));
-        return SourceFailed<PaperbackCatalog>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      final ({int statusCode, Uint8List bodyBytes})? response = await _getBounded(url, cancel: cancel);
+      if (response == null) {
+        return SourceFailed<PaperbackCatalog>(CancelledFailure(cancel?.reason ?? 'cancelled'));
       }
-      if (response!.statusCode != 200) {
+      if (response.statusCode != 200) {
         return SourceFailed<PaperbackCatalog>(SourceErrorFailure('Catalog $url answered HTTP ${response.statusCode}'));
       }
       final PaperbackCatalog catalog = PaperbackCatalog.parse(repository, utf8.decode(response.bodyBytes));
@@ -93,9 +138,18 @@ final class PaperbackSourceProvider implements SourceProvider {
   PaperbackCatalogEntry? entryFor(String packageId) => _entries[packageId];
 
   /// Downloads [entry]'s bundle from its installation entry point.
-  Future<SourceOutcome<Uint8List>> downloadBundle(PaperbackCatalogEntry entry) async {
+  Future<SourceOutcome<Uint8List>> downloadBundle(
+    PaperbackCatalogEntry entry, {
+    CancellationToken? cancel,
+  }) async {
     try {
-      final http.Response response = await client.get(entry.bundleUrl);
+      final ({int statusCode, Uint8List bodyBytes})? response = await _getBounded(
+        entry.bundleUrl,
+        cancel: cancel,
+      );
+      if (response == null) {
+        return SourceFailed<Uint8List>(CancelledFailure(cancel?.reason ?? 'cancelled'));
+      }
       if (response.statusCode != 200) {
         return SourceFailed<Uint8List>(
           SourceErrorFailure('Bundle ${entry.bundleUrl} answered HTTP ${response.statusCode}'),
@@ -103,6 +157,9 @@ final class PaperbackSourceProvider implements SourceProvider {
       }
       return SourceSuccess<Uint8List>(response.bodyBytes);
     } on Object catch (e) {
+      if (cancel != null && cancel.isCancelled) {
+        return SourceFailed<Uint8List>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
       return SourceFailed<Uint8List>(SourceErrorFailure('Bundle ${entry.bundleUrl} could not be fetched: $e'));
     }
   }
@@ -186,6 +243,7 @@ final class PaperbackSourceProvider implements SourceProvider {
       limits: limits,
       http: PaperbackHttp(_siteClient),
       browser: browser,
+      maxPauseBudget: interactionTimeout == null ? null : interactionTimeout! * 2,
       onLog: onLog,
     );
     final SourceOutcome<({PaperbackApiFamily family, List<PaperbackLoadedSource> sources})> loaded = await isolateHost

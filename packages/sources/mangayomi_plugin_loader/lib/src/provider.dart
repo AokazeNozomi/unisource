@@ -58,6 +58,9 @@ final class MangayomiSourceProvider implements SourceProvider {
   final void Function(String line)? onLog;
   final void Function(String secret)? onSecret;
 
+  /// Maximum bytes downloaded for a single catalog or extension source file (64 MiB).
+  static const int maxDownloadBytes = 64 * 1024 * 1024;
+
   final Map<String, MangayomiCatalogEntry> _entries = <String, MangayomiCatalogEntry>{};
 
   @override
@@ -74,7 +77,7 @@ final class MangayomiSourceProvider implements SourceProvider {
     }
     final Uri url = MangayomiCatalog.catalogUrl(repository, itemType: itemType);
     try {
-      final http.Response? response = await _getWithCancel(url, cancel);
+      final ({int statusCode, Uint8List bodyBytes})? response = await _getBoundedWithCancel(url, cancel: cancel);
       if (response == null) {
         return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel?.reason ?? 'cancelled'));
       }
@@ -84,7 +87,7 @@ final class MangayomiSourceProvider implements SourceProvider {
       String? repoJson;
       try {
         final Uri repoUrl = MangayomiCatalog.normalizeRepository(repository).resolve('repo.json');
-        final http.Response? repoRes = await _getWithCancel(repoUrl, cancel);
+        final ({int statusCode, Uint8List bodyBytes})? repoRes = await _getBoundedWithCancel(repoUrl, cancel: cancel);
         if (repoRes == null) {
           return SourceFailed<MangayomiCatalog>(CancelledFailure(cancel?.reason ?? 'cancelled'));
         }
@@ -115,28 +118,69 @@ final class MangayomiSourceProvider implements SourceProvider {
     }
   }
 
-  Future<http.Response?> _getWithCancel(Uri url, CancellationToken? cancel) async {
+  Future<({int statusCode, Uint8List bodyBytes})?> _getBoundedWithCancel(
+    Uri url, {
+    CancellationToken? cancel,
+    int maxBytes = maxDownloadBytes,
+  }) async {
     if (cancel != null && cancel.isCancelled) return null;
-    final Future<http.Response> req = client.get(url);
-    if (cancel == null) return req;
-    final http.Response? res = await Future.any<http.Response?>(<Future<http.Response?>>[
-      req,
-      cancel.whenCancelled.then((_) => null),
-    ]);
-    if (cancel.isCancelled || res == null) {
-      unawaited(req.then((_) {}, onError: (Object _, StackTrace _) {}));
-      return null;
+    if ((url.scheme != 'http' && url.scheme != 'https') || !url.hasAuthority || url.host.isEmpty) {
+      throw HostCallError(
+        '[capability-unavailable] Only http and https URLs are allowed',
+        details: <String, Object?>{'url': url.toString()},
+      );
     }
-    return res;
+    final elapsed = Stopwatch()..start();
+    final Future<http.StreamedResponse> req = client.send(http.Request('GET', url)).timeout(hostRequestTimeout);
+    final http.StreamedResponse? streamed;
+    if (cancel == null) {
+      streamed = await req;
+    } else {
+      streamed = await Future.any<http.StreamedResponse?>(<Future<http.StreamedResponse?>>[
+        req,
+        cancel.whenCancelled.then((_) => null),
+      ]);
+      if (cancel.isCancelled || streamed == null) {
+        unawaited(
+          req.then(
+            (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
+            onError: (Object _, StackTrace _) {},
+          ),
+        );
+        return null;
+      }
+    }
+    if (streamed.statusCode != 200) {
+      await streamed.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel();
+      return (statusCode: streamed.statusCode, bodyBytes: Uint8List(0));
+    }
+    final Duration remaining = hostRequestTimeout - elapsed.elapsed;
+    final Uint8List bodyBytes = await readBoundedBody(
+      streamed,
+      maxBytes,
+      url: url.toString(),
+      timeout: remaining <= Duration.zero ? Duration.zero : remaining,
+      cancel: cancel,
+    );
+    return (statusCode: streamed.statusCode, bodyBytes: bodyBytes);
   }
 
   /// Catalog entry behind [packageId] seen by [fetchCatalog].
   MangayomiCatalogEntry? entryFor(String packageId) => _entries[packageId];
 
   /// Downloads [entry]'s extension source file from [MangayomiCatalogEntry.sourceCodeUrl].
-  Future<SourceOutcome<Uint8List>> downloadSource(MangayomiCatalogEntry entry) async {
+  Future<SourceOutcome<Uint8List>> downloadSource(
+    MangayomiCatalogEntry entry, {
+    CancellationToken? cancel,
+  }) async {
     try {
-      final http.Response response = await client.get(entry.sourceCodeUrl);
+      final ({int statusCode, Uint8List bodyBytes})? response = await _getBoundedWithCancel(
+        entry.sourceCodeUrl,
+        cancel: cancel,
+      );
+      if (response == null) {
+        return SourceFailed<Uint8List>(CancelledFailure(cancel?.reason ?? 'cancelled'));
+      }
       if (response.statusCode != 200) {
         return SourceFailed<Uint8List>(
           SourceErrorFailure('Source ${entry.sourceCodeUrl} answered HTTP ${response.statusCode}'),
@@ -144,6 +188,9 @@ final class MangayomiSourceProvider implements SourceProvider {
       }
       return SourceSuccess<Uint8List>(response.bodyBytes);
     } on Object catch (e) {
+      if (cancel != null && cancel.isCancelled) {
+        return SourceFailed<Uint8List>(CancelledFailure(cancel.reason ?? 'cancelled'));
+      }
       return SourceFailed<Uint8List>(SourceErrorFailure('Source ${entry.sourceCodeUrl} could not be fetched: $e'));
     }
   }
@@ -232,6 +279,7 @@ final class MangayomiSourceProvider implements SourceProvider {
       cloudflareSolver: browser?.solveCloudflare,
     );
 
+    final Duration? maxPauseBudget = interactionTimeout == null ? null : interactionTimeout! * 2;
     final _MangayomiWorkerAdapter adapter = await switch (entry.language) {
       MangayomiSourceLanguage.javascript => () async {
         final MangayomiJsIsolateHost jsHost = await MangayomiJsIsolateHost.spawn(
@@ -240,6 +288,7 @@ final class MangayomiSourceProvider implements SourceProvider {
           browser: browser,
           extractors: extractors,
           hlsProxyResolver: hlsProxyResolver,
+          maxPauseBudget: maxPauseBudget,
           onLog: onLog,
           onSecret: onSecret,
         );
@@ -254,6 +303,7 @@ final class MangayomiSourceProvider implements SourceProvider {
           browser: browser,
           extractors: extractors,
           hlsProxyResolver: hlsProxyResolver,
+          maxPauseBudget: maxPauseBudget,
           onLog: onLog,
           onSecret: onSecret,
         );

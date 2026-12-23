@@ -115,25 +115,40 @@ class TeaVMParser implements NativeHtmlParser {
     _ensureTeaVMLoaded();
   }
 
+  final Set<int> _ownedHandles = <int>{};
+
+  int _track(int handle) {
+    if (handle >= 0) _ownedHandles.add(handle);
+    return handle;
+  }
+
+  List<int> _trackAll(List<int> handles) {
+    for (final handle in handles) {
+      if (handle >= 0) _ownedHandles.add(handle);
+    }
+    return handles;
+  }
+
   // =========================================================================
   // Parse
   // =========================================================================
 
   @override
-  int parse(String html, {String baseUri = ''}) => _callInt('parse', <JSAny?>[html.toJS, baseUri.toJS]);
+  int parse(String html, {String baseUri = ''}) => _track(_callInt('parse', <JSAny?>[html.toJS, baseUri.toJS]));
 
   @override
-  int parseFragment(String html, {String baseUri = ''}) => _callInt('parseFragment', <JSAny?>[html.toJS, baseUri.toJS]);
+  int parseFragment(String html, {String baseUri = ''}) =>
+      _track(_callInt('parseFragment', <JSAny?>[html.toJS, baseUri.toJS]));
 
   // =========================================================================
   // Select
   // =========================================================================
 
   @override
-  int select(int handle, String selector) => _callInt('select', <JSAny?>[handle.toJS, selector.toJS]);
+  int select(int handle, String selector) => _track(_callInt('select', <JSAny?>[handle.toJS, selector.toJS]));
 
   @override
-  int selectFirst(int handle, String selector) => _callInt('selectFirst', <JSAny?>[handle.toJS, selector.toJS]);
+  int selectFirst(int handle, String selector) => _track(_callInt('selectFirst', <JSAny?>[handle.toJS, selector.toJS]));
 
   // =========================================================================
   // Attributes
@@ -201,32 +216,32 @@ class TeaVMParser implements NativeHtmlParser {
   int size(int handle) => _callInt('size', <JSAny?>[handle.toJS]);
 
   @override
-  int get(int handle, int index) => _callInt('getAt', <JSAny?>[handle.toJS, index.toJS]);
+  int get(int handle, int index) => _track(_callInt('getAt', <JSAny?>[handle.toJS, index.toJS]));
 
   @override
-  int first(int handle) => _callInt('first', <JSAny?>[handle.toJS]);
+  int first(int handle) => _track(_callInt('first', <JSAny?>[handle.toJS]));
 
   @override
-  int last(int handle) => _callInt('last', <JSAny?>[handle.toJS]);
+  int last(int handle) => _track(_callInt('last', <JSAny?>[handle.toJS]));
 
   // =========================================================================
   // Navigation
   // =========================================================================
 
   @override
-  int parent(int handle) => _callInt('parent', <JSAny?>[handle.toJS]);
+  int parent(int handle) => _track(_callInt('parent', <JSAny?>[handle.toJS]));
 
   @override
-  int children(int handle) => _callInt('children', <JSAny?>[handle.toJS]);
+  int children(int handle) => _track(_callInt('children', <JSAny?>[handle.toJS]));
 
   @override
-  int nextSibling(int handle) => _callInt('nextSibling', <JSAny?>[handle.toJS]);
+  int nextSibling(int handle) => _track(_callInt('nextSibling', <JSAny?>[handle.toJS]));
 
   @override
-  int prevSibling(int handle) => _callInt('prevSibling', <JSAny?>[handle.toJS]);
+  int prevSibling(int handle) => _track(_callInt('prevSibling', <JSAny?>[handle.toJS]));
 
   @override
-  int siblings(int handle) => _callInt('siblings', <JSAny?>[handle.toJS]);
+  int siblings(int handle) => _track(_callInt('siblings', <JSAny?>[handle.toJS]));
 
   // =========================================================================
   // Mutation
@@ -265,15 +280,15 @@ class TeaVMParser implements NativeHtmlParser {
   // =========================================================================
 
   @override
-  int createElement(String tag) => _callInt('createElement', <JSAny?>[tag.toJS]);
+  int createElement(String tag) => _track(_callInt('createElement', <JSAny?>[tag.toJS]));
 
   @override
-  int createTextNode(String text) => _callInt('createTextNode', <JSAny?>[text.toJS]);
+  int createTextNode(String text) => _track(_callInt('createTextNode', <JSAny?>[text.toJS]));
 
   @override
   int createElements(List<int> elementHandles) {
     final JSArray<JSNumber> jsHandles = <JSNumber>[for (final int h in elementHandles) h.toJS].toJS;
-    return _callInt('createElements', <JSAny?>[jsHandles]);
+    return _track(_callInt('createElements', <JSAny?>[jsHandles]));
   }
 
   // =========================================================================
@@ -287,16 +302,16 @@ class TeaVMParser implements NativeHtmlParser {
   int childNodeSize(int handle) => _callInt('childNodeSize', <JSAny?>[handle.toJS]);
 
   @override
-  int childNode(int handle, int index) => _callInt('childNode', <JSAny?>[handle.toJS, index.toJS]);
+  int childNode(int handle, int index) => _track(_callInt('childNode', <JSAny?>[handle.toJS, index.toJS]));
 
   @override
-  List<int> childNodeHandles(int handle) => _callIntArray('childNodeHandles', <JSAny?>[handle.toJS]);
+  List<int> childNodeHandles(int handle) => _trackAll(_callIntArray('childNodeHandles', <JSAny?>[handle.toJS]));
 
   @override
   bool isTextNode(int handle) => _callBool('isTextNode', <JSAny?>[handle.toJS]);
 
   @override
-  int parentNode(int handle) => _callInt('parentNode', <JSAny?>[handle.toJS]);
+  int parentNode(int handle) => _track(_callInt('parentNode', <JSAny?>[handle.toJS]));
 
   @override
   String? nodeOuterHtml(int handle) => _callString('nodeOuterHtml', <JSAny?>[handle.toJS]);
@@ -309,7 +324,7 @@ class TeaVMParser implements NativeHtmlParser {
   // =========================================================================
 
   @override
-  List<int> textNodeHandles(int handle) => _callIntArray('textNodeHandles', <JSAny?>[handle.toJS]);
+  List<int> textNodeHandles(int handle) => _trackAll(_callIntArray('textNodeHandles', <JSAny?>[handle.toJS]));
 
   // =========================================================================
   // TextNode-level methods
@@ -332,11 +347,19 @@ class TeaVMParser implements NativeHtmlParser {
   // =========================================================================
 
   @override
-  void free(int handle) => _callVoid('free', <JSAny?>[handle.toJS]);
+  void free(int handle) {
+    _ownedHandles.remove(handle);
+    _callVoid('free', <JSAny?>[handle.toJS]);
+  }
 
   @override
-  void releaseAll() => _callVoid('disposeAll');
+  void releaseAll() {
+    for (final int handle in _ownedHandles) {
+      _callVoid('free', <JSAny?>[handle.toJS]);
+    }
+    _ownedHandles.clear();
+  }
 
   @override
-  void dispose() => _callVoid('disposeAll');
+  void dispose() => releaseAll();
 }

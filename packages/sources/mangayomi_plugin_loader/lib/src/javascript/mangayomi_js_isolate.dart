@@ -39,6 +39,7 @@ final class MangayomiJsIsolateHost {
     this._browser,
     this._extractors,
     this._hlsProxyResolver,
+    this._maxBrowserCallsPerOperation,
     this._onLog,
     this._onSecret,
   );
@@ -52,18 +53,27 @@ final class MangayomiJsIsolateHost {
   final MangayomiHostBrowser? _browser;
   final MangayomiExtractorRegistry _extractors;
   final MangayomiHlsProxyUrlResolver? _hlsProxyResolver;
+  final int _maxBrowserCallsPerOperation;
   final void Function(String line)? _onLog;
   final void Function(String secret)? _onSecret;
 
   final Map<int, Completer<SourceOutcome<Map<String, Object?>>>> _pending =
       <int, Completer<SourceOutcome<Map<String, Object?>>>>{};
   final Map<int, CancellationSource> _opCancels = <int, CancellationSource>{};
+  final Map<int, int> _opBrowserCalls = <int, int>{};
   JsInterruptToken? _interruptToken;
   int _runningOpId = 0;
   int _nextId = 1;
   bool _closed = false;
 
   static const Duration _closeGraceTimeout = Duration(milliseconds: 500);
+
+  /// Default maximum number of browser/WebView calls permitted per operation.
+  static const int defaultMaxBrowserCallsPerOperation = 4;
+
+  /// Default cumulative deadline-pause budget per operation when no explicit
+  /// pause budget is configured.
+  static const Duration defaultMaxPauseBudget = Duration(minutes: 2);
 
   bool get isClosed => _closed;
 
@@ -84,9 +94,12 @@ final class MangayomiJsIsolateHost {
     MangayomiHostBrowser? browser,
     MangayomiExtractorRegistry? extractors,
     MangayomiHlsProxyUrlResolver? hlsProxyResolver,
+    Duration? maxPauseBudget,
+    int maxBrowserCallsPerOperation = defaultMaxBrowserCallsPerOperation,
     void Function(String line)? onLog,
     void Function(String secret)? onSecret,
   }) async {
+    final Duration effectiveMaxPause = maxPauseBudget ?? defaultMaxPauseBudget;
     final fromWorker = ReceivePort();
     final onExit = ReceivePort();
     final ready = Completer<SendPort>();
@@ -102,6 +115,7 @@ final class MangayomiJsIsolateHost {
           limits.maxStackBytes,
           limits.operationDeadline.inMicroseconds,
           limits.jobSlice.inMicroseconds,
+          effectiveMaxPause.inMicroseconds,
         ],
         onExit: onExit.sendPort,
         errorsAreFatal: false,
@@ -132,6 +146,7 @@ final class MangayomiJsIsolateHost {
         browser,
         extractors ?? MangayomiExtractorRegistry(),
         hlsProxyResolver,
+        maxBrowserCallsPerOperation,
         onLog,
         onSecret,
       );
@@ -287,11 +302,13 @@ final class MangayomiJsIsolateHost {
     if (_closed) return;
     _closed = true;
     _interruptToken?.request();
+    _interruptToken?.release();
     _interruptToken = null;
     for (final CancellationSource c in _opCancels.values.toList()) {
       c.cancel('Mangayomi package closed');
     }
     _opCancels.clear();
+    _opBrowserCalls.clear();
     _failPending(const CancelledFailure('Mangayomi package closed'));
     _toWorker.send(const <String, Object?>{'op': 'close'});
     try {
@@ -317,6 +334,7 @@ final class MangayomiJsIsolateHost {
     final opCancel = CancellationSource();
     _pending[id] = completer;
     _opCancels[id] = opCancel;
+    _opBrowserCalls[id] = 0;
     if (cancel != null) {
       unawaited(
         cancel.whenCancelled.then((_) {
@@ -336,6 +354,7 @@ final class MangayomiJsIsolateHost {
     } finally {
       _pending.remove(id);
       _opCancels.remove(id);
+      _opBrowserCalls.remove(id);
     }
   }
 
@@ -343,8 +362,12 @@ final class MangayomiJsIsolateHost {
     final kind = msg['t'] as String?;
     switch (kind) {
       case 'token':
-        final addr = msg['address']! as int;
-        _interruptToken = addr == 0 ? null : JsInterruptToken.fromAddress(addr);
+        _interruptToken?.release();
+        _interruptToken = null;
+        if (!_closed) {
+          final addr = msg['address']! as int;
+          _interruptToken = addr == 0 ? null : JsInterruptToken.fromAddress(addr);
+        }
       case 'opStart':
         _runningOpId = msg['id']! as int;
       case 'opEnd':
@@ -370,6 +393,18 @@ final class MangayomiJsIsolateHost {
     }
   }
 
+  void _consumeBrowserCall(int opId) {
+    final int calls = (_opBrowserCalls[opId] ?? 0) + 1;
+    _opBrowserCalls[opId] = calls;
+    if (calls > _maxBrowserCallsPerOperation) {
+      throw BrowserStepException(
+        SourceErrorFailure(
+          '[resource-limit] Exceeded maximum browser calls per operation ($_maxBrowserCallsPerOperation)',
+        ),
+      );
+    }
+  }
+
   Future<void> _handleHostCall(Map<Object?, Object?> msg) async {
     final callId = msg['callId']! as int;
     final opId = msg['opId']! as int;
@@ -380,16 +415,19 @@ final class MangayomiJsIsolateHost {
       switch (kind) {
         case 'http':
           final int missesBefore = _http.captureMisses.length;
-          result = await _http.exchange(
-            method: msg['method']! as String,
-            url: msg['url']! as String,
-            headers: _nullableStringMap(msg['headers']),
-            body: msg['body'],
-            reqCopyWith: msg['reqCopyWith'] is Map<Object?, Object?>
-                ? Map<String, Object?>.from(msg['reqCopyWith']! as Map<Object?, Object?>)
-                : null,
-            maxBodyBytes: msg['maxBodyBytes']! as int,
-            cancel: cancel,
+          result = await MangayomiHttp.runWithCloudflareGuard(
+            () => _consumeBrowserCall(opId),
+            () => _http.exchange(
+              method: msg['method']! as String,
+              url: msg['url']! as String,
+              headers: _nullableStringMap(msg['headers']),
+              body: msg['body'],
+              reqCopyWith: msg['reqCopyWith'] is Map<Object?, Object?>
+                  ? Map<String, Object?>.from(msg['reqCopyWith']! as Map<Object?, Object?>)
+                  : null,
+              maxBodyBytes: msg['maxBodyBytes']! as int,
+              cancel: cancel,
+            ),
           );
           if (_http.captureMisses.length > missesBefore) {
             throw BrowserStepException(
@@ -403,19 +441,23 @@ final class MangayomiJsIsolateHost {
               CapabilityUnavailableFailure('evaluateJavascriptViaWebview', 'No browser port on this host'),
             );
           }
+          _consumeBrowserCall(opId);
           result = await b.evaluateViaWebView(
             msg['url']! as String,
             _stringMap(msg['headers']),
             <String>[for (final Object? s in msg['scripts']! as List<Object?>) '$s'],
-            Duration(seconds: msg['timeoutSeconds']! as int),
+            Duration(seconds: clampWebViewTimeoutSeconds(msg['timeoutSeconds'])),
             cancel,
           );
         case 'extract':
           final ctx = MangayomiExtractorContext(httpClient: _http, cancel: cancel);
-          final Object? raw = await _extractors.invoke(
-            msg['name']! as String,
-            ctx,
-            msg['args']! as List<Object?>,
+          final Object? raw = await MangayomiHttp.runWithCloudflareGuard(
+            () => _consumeBrowserCall(opId),
+            () => _extractors.invoke(
+              msg['name']! as String,
+              ctx,
+              msg['args']! as List<Object?>,
+            ),
           );
           if (raw is List<MVideo>) {
             result = <Map<String, Object?>>[for (final MVideo v in raw) v.toJson()];
@@ -427,11 +469,14 @@ final class MangayomiJsIsolateHost {
           final url = msg['url']! as String;
           result = resolver == null ? url : await resolver(url, _stringMap(msg['headers']));
         case 'parseEpub':
-          final http.Response res = await _http.sendResponse(
-            method: 'GET',
-            url: Uri.parse(msg['url']! as String),
-            headers: _stringMap(msg['headers']),
-            cancel: cancel,
+          final http.Response res = await MangayomiHttp.runWithCloudflareGuard(
+            () => _consumeBrowserCall(opId),
+            () => _http.sendResponse(
+              method: 'GET',
+              url: Uri.parse(msg['url']! as String),
+              headers: _stringMap(msg['headers']),
+              cancel: cancel,
+            ),
           );
           final ParsedEpubBook book = MangayomiEpubParser.parseBytes(res.bodyBytes);
           result = <String, Object?>{
@@ -440,11 +485,14 @@ final class MangayomiJsIsolateHost {
             'chapters': <String>[for (final ParsedEpubChapter ch in book.chapters) ch.title],
           };
         case 'parseEpubChapter':
-          final http.Response res = await _http.sendResponse(
-            method: 'GET',
-            url: Uri.parse(msg['url']! as String),
-            headers: _stringMap(msg['headers']),
-            cancel: cancel,
+          final http.Response res = await MangayomiHttp.runWithCloudflareGuard(
+            () => _consumeBrowserCall(opId),
+            () => _http.sendResponse(
+              method: 'GET',
+              url: Uri.parse(msg['url']! as String),
+              headers: _stringMap(msg['headers']),
+              cancel: cancel,
+            ),
           );
           final ParsedEpubBook book = MangayomiEpubParser.parseBytes(res.bodyBytes);
           final target = msg['chapterTitle']! as String;
@@ -470,6 +518,7 @@ final class MangayomiJsIsolateHost {
   }
 
   void _onWorkerExit() {
+    _interruptToken?.release();
     _interruptToken = null;
     if (_closed) return;
     _closed = true;
@@ -512,6 +561,7 @@ void _workerMain(List<Object?> init) {
     operationDeadline: Duration(microseconds: init[3]! as int),
     jobSlice: Duration(microseconds: init[4]! as int),
   );
+  final maxPauseBudget = Duration(microseconds: init[5]! as int);
 
   final inbox = ReceivePort();
   toHost.send(inbox.sendPort);
@@ -526,18 +576,23 @@ void _workerMain(List<Object?> init) {
   SourceJsRuntime? runtime;
   MangayomiJsHost? host;
   var chain = Future<void>.value();
+  final pauser = _BoundedDeadlinePauser(
+    maxPauseBudget: maxPauseBudget,
+    onPause: () => runtime?.pauseDeadline(),
+    onResume: () => runtime?.resumeDeadline(),
+  );
 
   Future<Object?> callHost(String kind, Map<String, Object?> args, {bool pauseDeadline = false}) async {
     if (closing) throw const HostCallError('[cancelled] Mangayomi package closed');
     final int callId = nextHostCall++;
     final completer = Completer<Object?>();
     hostReplies[callId] = completer;
-    if (pauseDeadline) runtime?.pauseDeadline();
+    if (pauseDeadline) pauser.acquire();
     toHost.send(<String, Object?>{'t': 'host', 'callId': callId, 'opId': currentOpId, 'kind': kind, ...args});
     try {
       return await completer.future;
     } finally {
-      if (pauseDeadline) runtime?.resumeDeadline();
+      if (pauseDeadline) pauser.release();
     }
   }
 
@@ -556,6 +611,7 @@ void _workerMain(List<Object?> init) {
       return;
     }
     currentOpId = id;
+    pauser.reset();
     toHost.send(<String, Object?>{'t': 'opStart', 'id': id});
     try {
       final Map<String, Object?> ok = await body(cancel.token);
@@ -567,6 +623,7 @@ void _workerMain(List<Object?> init) {
     } on Object catch (e) {
       if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': SourceErrorFailure('$e')});
     } finally {
+      pauser.reset();
       cancels.remove(id);
       if (currentOpId == id) currentOpId = 0;
       if (!closing) toHost.send(<String, Object?>{'t': 'opEnd', 'id': id});
@@ -579,6 +636,7 @@ void _workerMain(List<Object?> init) {
     if (op == 'close') {
       if (closing) return;
       closing = true;
+      pauser.reset();
       for (final CancellationSource c in cancels.values) {
         c.cancel('Mangayomi package closed');
       }
@@ -600,11 +658,11 @@ void _workerMain(List<Object?> init) {
       return;
     }
     if (op == 'pauseDeadline') {
-      runtime?.pauseDeadline();
+      pauser.acquire();
       return;
     }
     if (op == 'resumeDeadline') {
-      runtime?.resumeDeadline();
+      pauser.release();
       return;
     }
     if (op == 'hostReply') {
@@ -812,4 +870,77 @@ void _workerMain(List<Object?> init) {
       }
     });
   });
+}
+
+/// Bounds cumulative `pauseDeadline` duration per operation so repeated browser
+/// or Cloudflare calls cannot freeze the operation deadline indefinitely.
+final class _BoundedDeadlinePauser {
+  _BoundedDeadlinePauser({
+    required this.maxPauseBudget,
+    required this.onPause,
+    required this.onResume,
+  });
+
+  final Duration maxPauseBudget;
+  final void Function() onPause;
+  final void Function() onResume;
+
+  final Stopwatch _watch = Stopwatch();
+  Timer? _budgetTimer;
+  Duration _used = Duration.zero;
+  int _activeDepth = 0;
+  bool _currentlyPaused = false;
+
+  void reset() {
+    _cancelTimer();
+    if (_currentlyPaused) {
+      _currentlyPaused = false;
+      onResume();
+    }
+    _watch
+      ..stop()
+      ..reset();
+    _used = Duration.zero;
+    _activeDepth = 0;
+  }
+
+  void acquire() {
+    _activeDepth++;
+    if (_activeDepth > 1 || _currentlyPaused) return;
+    final Duration remaining = maxPauseBudget - _used;
+    if (remaining <= Duration.zero) return;
+    _currentlyPaused = true;
+    _watch
+      ..reset()
+      ..start();
+    onPause();
+    _budgetTimer = Timer(remaining, _expireBudget);
+  }
+
+  void release() {
+    if (_activeDepth == 0) return;
+    _activeDepth--;
+    if (_activeDepth > 0 || !_currentlyPaused) return;
+    _cancelTimer();
+    _watch.stop();
+    _used += _watch.elapsed;
+    _watch.reset();
+    _currentlyPaused = false;
+    onResume();
+  }
+
+  void _expireBudget() {
+    _budgetTimer = null;
+    if (!_currentlyPaused) return;
+    _watch.stop();
+    _used = maxPauseBudget;
+    _watch.reset();
+    _currentlyPaused = false;
+    onResume();
+  }
+
+  void _cancelTimer() {
+    _budgetTimer?.cancel();
+    _budgetTimer = null;
+  }
 }

@@ -49,6 +49,27 @@ final class MangayomiHttp {
   final Map<String, BrowserCookie> _cookies = <String, BrowserCookie>{};
   String? _solvedUserAgent;
 
+  static const int maxAllowedRedirects = 20;
+
+  static const Object _cloudflareGuardZoneKey = Object();
+
+  /// Runs [body] with [onBeforeSolve] invoked synchronously before any
+  /// Cloudflare challenge solve triggered inside [body].
+  static Future<T> runWithCloudflareGuard<T>(
+    void Function() onBeforeSolve,
+    Future<T> Function() body,
+  ) => runZoned(
+    body,
+    zoneValues: <Object?, Object?>{_cloudflareGuardZoneKey: onBeforeSolve},
+  );
+
+  static int _clampMaxRedirects(Object? raw, {int fallback = 5}) {
+    if (raw is! num || !raw.isFinite) return fallback;
+    if (raw <= 0) return 0;
+    if (raw >= maxAllowedRedirects) return maxAllowedRedirects;
+    return raw.toInt().clamp(0, maxAllowedRedirects);
+  }
+
   /// Executes one HTTP request and returns Mangayomi's response map shape
   /// (`body`, `bodyBytes`, `headers`, `statusCode`, `isRedirect`,
   /// `persistentConnection`, `reasonPhrase`, `request`).
@@ -63,7 +84,7 @@ final class MangayomiHttp {
   }) async {
     final int limit = maxBodyBytes ?? defaultMaxBodyBytes;
     final bool followRedirects = reqCopyWith?['followRedirects'] as bool? ?? true;
-    final int maxRedirects = (reqCopyWith?['maxRedirects'] as num?)?.toInt() ?? 5;
+    final int maxRedirects = _clampMaxRedirects(reqCopyWith?['maxRedirects']);
     final String upperMethod = method.toUpperCase();
 
     _HttpResult result = await _sendFollowingRedirects(
@@ -88,9 +109,20 @@ final class MangayomiHttp {
           '[interaction-required] Cloudflare challenge encountered and no browser port is configured',
         );
       }
+      final Object? zoneGuard = Zone.current[_cloudflareGuardZoneKey];
+      if (zoneGuard is void Function()) {
+        zoneGuard();
+      }
+      final solverHeaders = Map<String, String>.of(result.effectiveHeaders);
+      if (!_sameOrigin(_parseAllowedUri(url), result.finalUrl)) {
+        solverHeaders.removeWhere((String k, String _) {
+          final String lower = k.toLowerCase();
+          return lower == 'authorization' || lower == 'cookie';
+        });
+      }
       final CloudflareSolveResult solved = await solver(
         result.finalUrl.toString(),
-        headers ?? const <String, String>{},
+        solverHeaders,
         _cookiesFor(result.finalUrl),
         cancel ?? CancellationToken.none,
       );
@@ -266,6 +298,7 @@ final class MangayomiHttp {
         finalUrl: currentUri,
         method: currentMethod,
         requestHeaders: req.headers,
+        effectiveHeaders: currentHeaders == null ? const <String, String>{} : Map<String, String>.of(currentHeaders),
         contentLength: req.contentLength,
         followRedirects: followRedirects,
         maxRedirects: maxRedirects,
@@ -412,14 +445,33 @@ final class MangayomiHttp {
 
   void _storeCookie(String fallbackHost, BrowserCookie cookie, {DateTime? now}) {
     final DateTime current = (now ?? DateTime.now()).toUtc();
-    final String normalizedDomain = (cookie.domain ?? fallbackHost).replaceFirst(RegExp(r'^\.'), '').toLowerCase();
-    final key = '$normalizedDomain|${cookie.name}';
+    final String? rawDomain = cookie.domain?.trim();
+    final String effectiveDomain;
+    if (rawDomain != null && rawDomain.isNotEmpty) {
+      if (!_isAllowedCookieDomain(fallbackHost, rawDomain)) {
+        return;
+      }
+      effectiveDomain = rawDomain.replaceFirst(RegExp(r'^\.'), '').toLowerCase();
+    } else {
+      final String normalizedFallback = fallbackHost.trim().toLowerCase();
+      if (normalizedFallback.isEmpty) return;
+      effectiveDomain = normalizedFallback;
+    }
+    final key = '$effectiveDomain|${cookie.name}';
     final DateTime? expires = cookie.expires;
     if (expires != null && !expires.toUtc().isAfter(current)) {
       _cookies.remove(key);
       return;
     }
-    _cookies[key] = cookie;
+    _cookies[key] = BrowserCookie(
+      name: cookie.name,
+      value: cookie.value,
+      domain: effectiveDomain,
+      path: cookie.path ?? '/',
+      expires: expires,
+      secure: cookie.secure,
+      httpOnly: cookie.httpOnly,
+    );
   }
 
   List<BrowserCookie> _cookiesFor(Uri uri) {
@@ -468,6 +520,7 @@ final class _HttpResult {
     required this.finalUrl,
     required this.method,
     required this.requestHeaders,
+    required this.effectiveHeaders,
     required this.contentLength,
     required this.followRedirects,
     required this.maxRedirects,
@@ -482,6 +535,7 @@ final class _HttpResult {
   final Uri finalUrl;
   final String method;
   final Map<String, String> requestHeaders;
+  final Map<String, String> effectiveHeaders;
   final int contentLength;
   final bool followRedirects;
   final int maxRedirects;

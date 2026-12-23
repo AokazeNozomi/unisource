@@ -129,14 +129,34 @@ final class RuntimeArtifact {
     baseDir: dir,
   );
 
-  /// The binary on disk.
-  File get file => File(p.normalize(p.join(baseDir ?? '.', path)));
+  /// The binary on disk. Throws [RuntimeArtifactException] if [path] is
+  /// absolute or escapes [baseDir].
+  File get file {
+    if (path.isEmpty ||
+        path.contains('\u0000') ||
+        p.isAbsolute(path) ||
+        p.posix.isAbsolute(path) ||
+        p.windows.isAbsolute(path)) {
+      throw RuntimeArtifactException('$name path "$path" must be relative to the manifest directory');
+    }
+    final String base = p.normalize(p.absolute(baseDir ?? '.'));
+    final String resolved = p.normalize(p.join(base, path));
+    if (!p.isWithin(base, resolved)) {
+      throw RuntimeArtifactException('$name path "$path" escapes manifest directory $base');
+    }
+    return File(resolved);
+  }
 
-  /// Returns the binary if it exists and matches [sha256], otherwise throws
-  /// [RuntimeArtifactException].
+  /// Returns the binary if it exists within the manifest directory and matches
+  /// [sha256], otherwise throws [RuntimeArtifactException].
   File verifiedFile() {
     final File f = file;
     if (!f.existsSync()) throw RuntimeArtifactException('$name is missing at ${f.path}');
+    final String realBase = Directory(p.normalize(p.absolute(baseDir ?? '.'))).resolveSymbolicLinksSync();
+    final String realFile = f.resolveSymbolicLinksSync();
+    if (!p.isWithin(realBase, realFile)) {
+      throw RuntimeArtifactException('$name at ${f.path} resolves outside manifest directory $realBase');
+    }
     final actual = crypto.sha256.convert(f.readAsBytesSync()).toString();
     if (actual != sha256) {
       throw RuntimeArtifactException('$name at ${f.path} has SHA-256 $actual, manifest expects $sha256');

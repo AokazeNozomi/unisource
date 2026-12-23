@@ -723,8 +723,11 @@ QjsdValue *qjsd_throw_error(JSContext *ctx, const char *message) {
 }
 
 QjsdValue *qjsd_throw_uncatchable_error(JSContext *ctx, const char *message) {
-  return box(ctx, JS_ThrowInternalError(ctx, "%s",
-                                        message != NULL ? message : "interrupted"));
+  JS_ThrowInternalError(ctx, "%s",
+                        message != NULL ? message : "interrupted");
+  JSValue err = JS_GetException(ctx);
+  JS_SetUncatchableError(ctx, err);
+  return box(ctx, JS_Throw(ctx, err));
 }
 
 QjsdValue *qjsd_throw_out_of_memory(JSContext *ctx) {

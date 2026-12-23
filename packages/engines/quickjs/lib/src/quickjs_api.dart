@@ -399,12 +399,14 @@ final class JsContext {
     final uncatchable = b.qjsd_is_uncatchable(raw) != 0;
     // Describing the error may invoke user getters or `toString()`. Keep a
     // bounded deadline and memory cap so hostile getters cannot hang or OOM
-    // the worker, then restore the caller's configured limits.
+    // the worker, then restore the caller's configured limits. Never extend a
+    // deadline that has already expired.
     final int? limit = runtime._memoryLimit;
     final int deadline = runtime._deadline;
     final int now = b.qjsd_now_ns();
+    final bool deadlineExpired = deadline > 0 && now >= deadline;
     final int maxDescribeDeadline = now + _exceptionDescribeTimeoutNs;
-    final describeDeadline = deadline > now && deadline < maxDescribeDeadline ? deadline : maxDescribeDeadline;
+    final describeDeadline = deadline > 0 && deadline < maxDescribeDeadline ? deadline : maxDescribeDeadline;
     final int describeMemoryLimit = limit ?? (runtime.allocatedBytes + _exceptionDescribeDefaultMemoryCap);
     b.qjsd_runtime_set_memory_limit(runtime._ptr, describeMemoryLimit);
     b.qjsd_runtime_set_deadline(runtime._ptr, describeDeadline);
@@ -417,6 +419,7 @@ final class JsContext {
         interruptReason: reason,
         uncatchable: uncatchable,
         memoryLimitHit: memoryLimitHit,
+        deadlineExpired: deadlineExpired,
       );
     } finally {
       exception.dispose();

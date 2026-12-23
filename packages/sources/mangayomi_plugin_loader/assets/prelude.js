@@ -228,8 +228,27 @@
     globalThis.__myHost.getMapValue(String(source ?? ''), String(attr ?? ''), Boolean(encode));
   globalThis.parseStatus = (status, statusList = []) =>
     globalThis.__myHost.parseStatus(String(status ?? ''), Array.isArray(statusList) ? statusList : []);
-  globalThis.regExp = (expression, source, replace, type, group) =>
-    globalThis.__myHost.regExp(String(expression ?? ''), String(source ?? ''), String(replace ?? ''), Number(type ?? 0), Number(group ?? 0));
+  // Executed inside QuickJS so libregexp honours the QuickJS interrupt
+  // handler / operation deadline instead of hanging the Dart host isolate.
+  globalThis.regExp = (expression, source, replace, type, group) => {
+    const expr = String(expression ?? '');
+    const src = String(source ?? '');
+    const rep = String(replace ?? '');
+    const mode = Number(type ?? 0);
+    const grp = Number(group ?? 0);
+    try {
+      if (mode === 0) {
+        return src.replace(new RegExp(expr, 'g'), () => rep);
+      }
+      const match = new RegExp(expr).exec(src);
+      if (!match) return '';
+      return Number.isInteger(grp) && grp >= 0 && grp < match.length && match[grp] !== undefined
+        ? match[grp]
+        : '';
+    } catch (_) {
+      return '';
+    }
+  };
   globalThis.sortMapList = (list, value, type = 0) =>
     globalThis.__myHost.sortMapList(Array.isArray(list) ? list : [], String(value ?? ''), Number(type ?? 0));
 

@@ -15,6 +15,19 @@ class SwiftSoupParser implements NativeHtmlParser {
   }
 
   static bool _loaded = false;
+  final Set<int> _ownedHandles = <int>{};
+
+  int _track(int handle) {
+    if (handle >= 0) _ownedHandles.add(handle);
+    return handle;
+  }
+
+  List<int> _trackAll(List<int> handles) {
+    for (final handle in handles) {
+      if (handle >= 0) _ownedHandles.add(handle);
+    }
+    return handles;
+  }
 
   /// Forces the SwiftSoup dylib to load via @ffi.Native resolution, which
   /// registers all ObjC classes before any `objc.getClass()` lookup.
@@ -43,19 +56,19 @@ class SwiftSoupParser implements NativeHtmlParser {
   // -- Parsing --
 
   @override
-  int parse(String html, {String baseUri = ''}) => SwiftSoupBridge.parse(_ns(html), baseUri: _ns(baseUri));
+  int parse(String html, {String baseUri = ''}) => _track(SwiftSoupBridge.parse(_ns(html), baseUri: _ns(baseUri)));
 
   @override
   int parseFragment(String html, {String baseUri = ''}) =>
-      SwiftSoupBridge.parseFragment(_ns(html), baseUri: _ns(baseUri));
+      _track(SwiftSoupBridge.parseFragment(_ns(html), baseUri: _ns(baseUri)));
 
   // -- CSS Selectors --
 
   @override
-  int select(int handle, String selector) => SwiftSoupBridge.select(handle, selector: _ns(selector));
+  int select(int handle, String selector) => _track(SwiftSoupBridge.select(handle, selector: _ns(selector)));
 
   @override
-  int selectFirst(int handle, String selector) => SwiftSoupBridge.selectFirst(handle, selector: _ns(selector));
+  int selectFirst(int handle, String selector) => _track(SwiftSoupBridge.selectFirst(handle, selector: _ns(selector)));
 
   // -- Attributes --
 
@@ -121,30 +134,30 @@ class SwiftSoupParser implements NativeHtmlParser {
   int size(int handle) => SwiftSoupBridge.size(handle);
 
   @override
-  int get(int handle, int index) => SwiftSoupBridge.get(handle, index: index);
+  int get(int handle, int index) => _track(SwiftSoupBridge.get(handle, index: index));
 
   @override
-  int first(int handle) => SwiftSoupBridge.first(handle);
+  int first(int handle) => _track(SwiftSoupBridge.first(handle));
 
   @override
-  int last(int handle) => SwiftSoupBridge.last(handle);
+  int last(int handle) => _track(SwiftSoupBridge.last(handle));
 
   // -- Navigation --
 
   @override
-  int parent(int handle) => SwiftSoupBridge.parent(handle);
+  int parent(int handle) => _track(SwiftSoupBridge.parent(handle));
 
   @override
-  int children(int handle) => SwiftSoupBridge.children(handle);
+  int children(int handle) => _track(SwiftSoupBridge.children(handle));
 
   @override
-  int nextSibling(int handle) => SwiftSoupBridge.nextSibling(handle);
+  int nextSibling(int handle) => _track(SwiftSoupBridge.nextSibling(handle));
 
   @override
-  int prevSibling(int handle) => SwiftSoupBridge.prevSibling(handle);
+  int prevSibling(int handle) => _track(SwiftSoupBridge.prevSibling(handle));
 
   @override
-  int siblings(int handle) => SwiftSoupBridge.siblings(handle);
+  int siblings(int handle) => _track(SwiftSoupBridge.siblings(handle));
 
   // -- Mutation --
 
@@ -171,10 +184,10 @@ class SwiftSoupParser implements NativeHtmlParser {
   // -- Element/TextNode creation --
 
   @override
-  int createElement(String tag) => SwiftSoupBridge.createElement(_ns(tag));
+  int createElement(String tag) => _track(SwiftSoupBridge.createElement(_ns(tag)));
 
   @override
-  int createTextNode(String text) => SwiftSoupBridge.createTextNode(_ns(text));
+  int createTextNode(String text) => _track(SwiftSoupBridge.createTextNode(_ns(text)));
 
   @override
   int createElements(List<int> elementHandles) {
@@ -182,7 +195,7 @@ class SwiftSoupParser implements NativeHtmlParser {
     for (final h in elementHandles) {
       nsArr.addObject(h.toNSNumber());
     }
-    return SwiftSoupBridge.createElements(nsArr);
+    return _track(SwiftSoupBridge.createElements(nsArr));
   }
 
   // -- Node-level methods --
@@ -194,16 +207,16 @@ class SwiftSoupParser implements NativeHtmlParser {
   int childNodeSize(int handle) => SwiftSoupBridge.childNodeSize(handle);
 
   @override
-  int childNode(int handle, int index) => SwiftSoupBridge.childNode(handle, index: index);
+  int childNode(int handle, int index) => _track(SwiftSoupBridge.childNode(handle, index: index));
 
   @override
-  List<int> childNodeHandles(int handle) => _handleList(SwiftSoupBridge.childNodeHandles(handle));
+  List<int> childNodeHandles(int handle) => _trackAll(_handleList(SwiftSoupBridge.childNodeHandles(handle)));
 
   @override
   bool isTextNode(int handle) => SwiftSoupBridge.isTextNode(handle);
 
   @override
-  int parentNode(int handle) => SwiftSoupBridge.parentNode(handle);
+  int parentNode(int handle) => _track(SwiftSoupBridge.parentNode(handle));
 
   @override
   String? nodeOuterHtml(int handle) => _str(SwiftSoupBridge.nodeOuterHtml(handle));
@@ -214,7 +227,7 @@ class SwiftSoupParser implements NativeHtmlParser {
   // -- Element-level --
 
   @override
-  List<int> textNodeHandles(int handle) => _handleList(SwiftSoupBridge.textNodeHandles(handle));
+  List<int> textNodeHandles(int handle) => _trackAll(_handleList(SwiftSoupBridge.textNodeHandles(handle)));
 
   // -- TextNode-level --
 
@@ -233,11 +246,19 @@ class SwiftSoupParser implements NativeHtmlParser {
   // -- Lifecycle --
 
   @override
-  void free(int handle) => SwiftSoupBridge.free(handle);
+  void free(int handle) {
+    _ownedHandles.remove(handle);
+    SwiftSoupBridge.free(handle);
+  }
 
   @override
-  void releaseAll() => SwiftSoupBridge.releaseAll();
+  void releaseAll() {
+    for (final int handle in _ownedHandles) {
+      SwiftSoupBridge.free(handle);
+    }
+    _ownedHandles.clear();
+  }
 
   @override
-  void dispose() => SwiftSoupBridge.dispose();
+  void dispose() => releaseAll();
 }

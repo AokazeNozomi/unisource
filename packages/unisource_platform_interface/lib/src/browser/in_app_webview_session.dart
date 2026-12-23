@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:collection';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:unisource_api/unisource_api.dart';
@@ -15,11 +17,18 @@ abstract interface class InAppWebViewPortHost {
   GlobalKey<NavigatorState>? get navigatorKey;
   int get validFrom;
   bool get isBackgrounded;
-  SourceIdentity? get activeStorageSource;
-  set activeStorageSource(SourceIdentity? value);
 
   void log(String message);
-  Future<void> ensureStorageOwner(SourceIdentity source);
+  Future<BrowserOutcome<T>> runWithOwnedStorage<T>(
+    SourceIdentity source,
+    Future<T> Function() action, {
+    BrowserCancelled<T>? Function()? checkAlive,
+  });
+  Future<List<BrowserCookie>> readCookies(Uri url);
+  Future<void> writeCookie(Uri url, BrowserCookie cookie);
+  Future<void> wipeStorageOnSessionClose(SourceIdentity source);
+  Future<void> awaitOverlayTeardown();
+  Future<void> releaseOfflineNetworkGuard();
   void removeSession(InAppWebViewBrowserSession session);
 }
 
@@ -50,14 +59,19 @@ final class InAppWebViewBrowserSession implements BrowserSession {
   final String _bridgeName = BrowserMessageChannel.randomBridgeName();
   final Completer<InAppWebViewController> _ready = Completer<InAppWebViewController>();
   final ValueNotifier<bool> _visible = ValueNotifier<bool>(false);
+  bool _visibleDisposed = false;
 
   OverlayEntry? _overlayEntry;
   HeadlessInAppWebView? _headless;
   InAppWebViewController? _controller;
+  Future<void>? _teardownFuture;
+  Future<BrowserOutcome<void>>? _wipeFuture;
   _PendingNav? _nav;
   BrowserPendingOp<void>? _interaction;
   Uri? _topUrl;
   String? _closedReason;
+
+  static const Duration _quiesceStepTimeout = Duration(milliseconds: 250);
 
   bool get isClosed => _closedReason != null;
 
@@ -73,10 +87,27 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     dismissInteraction(const BrowserCompleted<void>(null));
   }
 
+  /// Attaches a controller and/or overlay entry without instantiating a native
+  /// platform view (for VM unit/widget tests).
+  @visibleForTesting
+  void debugAttachWebView({
+    InAppWebViewController? controller,
+    OverlayEntry? overlayEntry,
+  }) {
+    if (overlayEntry != null) _overlayEntry = overlayEntry;
+    if (controller != null) onWebViewCreated(controller);
+  }
+
   Future<BrowserOutcome<void>> startSession(CancellationToken? cancel) async {
     final BrowserPendingOp<void> op = _ops.track<void>('openSession', cancel);
+    final Set<String>? offlineHosts = _host.offlineAllowedHosts;
+    final UnmodifiableListView<UserScript>? initialUserScripts = offlineHosts == null
+        ? null
+        : UnmodifiableListView<UserScript>(<UserScript>[
+            InAppWebViewScriptBridge.offlineHardeningUserScript(offlineHosts),
+          ]);
     final InAppWebViewSettings settings = InAppWebViewSettingsPolicy.build(
-      offlineAllowedHosts: _host.offlineAllowedHosts,
+      offlineAllowedHosts: offlineHosts,
       inspectable: _host.inspectable,
       initialUserAgent: initialUserAgent,
     );
@@ -89,6 +120,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
             onDismiss: () => dismissInteraction(const BrowserCompleted<void>(null)),
             webView: InAppWebView(
               initialSettings: settings,
+              initialUserScripts: initialUserScripts,
               onWebViewCreated: onWebViewCreated,
               shouldOverrideUrlLoading: onShouldOverrideUrlLoading,
               shouldInterceptRequest: onShouldInterceptRequest,
@@ -105,6 +137,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
       } else {
         final headless = HeadlessInAppWebView(
           initialSettings: settings,
+          initialUserScripts: initialUserScripts,
           onWebViewCreated: onWebViewCreated,
           shouldOverrideUrlLoading: onShouldOverrideUrlLoading,
           shouldInterceptRequest: onShouldInterceptRequest,
@@ -134,6 +167,10 @@ final class InAppWebViewBrowserSession implements BrowserSession {
   }
 
   void onWebViewCreated(InAppWebViewController controller) {
+    if (isClosed) {
+      unawaited(_quiesceController(controller));
+      return;
+    }
     _controller = controller;
     controller.addJavaScriptHandler(
       handlerName: _bridgeName,
@@ -317,14 +354,19 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     }
     final _PendingNav nav = beginNavigation(url, cancel, 'loadUrl');
     try {
-      await _host.ensureStorageOwner(source);
-      if (nav.op.isSettled) return await nav.op.future;
-      await _controller!.loadUrl(
-        urlRequest: URLRequest(
-          url: WebUri.uri(url),
-          headers: headers.isEmpty ? null : headers,
+      final BrowserOutcome<void> outcome = await _host.runWithOwnedStorage<void>(
+        source,
+        () => _controller!.loadUrl(
+          urlRequest: URLRequest(
+            url: WebUri.uri(url),
+            headers: headers.isEmpty ? null : headers,
+          ),
         ),
+        checkAlive: () => _checkOpAlive<void>(nav.op, cancel),
       );
+      if (outcome is BrowserCancelled<void>) {
+        nav.op.cancel(outcome.reason);
+      }
     } on Object catch (e) {
       nav.op.settle(BrowserNavigationFailed<BrowserPage>(url, '$e'));
     }
@@ -346,13 +388,18 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     if (refused != null) return refused;
     final _PendingNav nav = beginNavigation(baseUrl, cancel, 'loadData', isLoadData: true);
     try {
-      await _host.ensureStorageOwner(source);
-      if (nav.op.isSettled) return await nav.op.future;
-      await _controller!.loadData(
-        data: html,
-        baseUrl: WebUri.uri(baseUrl),
-        historyUrl: WebUri.uri(baseUrl),
+      final BrowserOutcome<void> outcome = await _host.runWithOwnedStorage<void>(
+        source,
+        () => _controller!.loadData(
+          data: html,
+          baseUrl: WebUri.uri(baseUrl),
+          historyUrl: WebUri.uri(baseUrl),
+        ),
+        checkAlive: () => _checkOpAlive<void>(nav.op, cancel),
       );
+      if (outcome is BrowserCancelled<void>) {
+        nav.op.cancel(outcome.reason);
+      }
     } on Object catch (e) {
       nav.op.settle(BrowserNavigationFailed<BrowserPage>(baseUrl, '$e'));
     }
@@ -398,11 +445,10 @@ final class InAppWebViewBrowserSession implements BrowserSession {
           await controller.removeUserScriptsByGroupName(groupName: groupName);
           if (handler != null) {
             await controller.addUserScript(
-              userScript: UserScript(
+              userScript: InAppWebViewScriptBridge.channelUserScript(
                 groupName: groupName,
-                source: InAppWebViewScriptBridge.channelScript(bridgeName: _bridgeName, channelName: name),
-                injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                forMainFrameOnly: false,
+                bridgeName: _bridgeName,
+                channelName: name,
               ),
             );
           }
@@ -422,6 +468,13 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     }
   }
 
+  BrowserCancelled<T>? _checkOpAlive<T>(BrowserPendingOp<Object?> op, CancellationToken? cancel) {
+    final BrowserCancelled<T>? dead = checkAlive<T>(cancel);
+    if (dead != null) return dead;
+    if (op.isSettled) return BrowserCancelled<T>('Operation cancelled');
+    return null;
+  }
+
   @override
   Future<BrowserOutcome<List<BrowserCookie>>> getCookies(
     Uri url, {
@@ -433,13 +486,14 @@ final class InAppWebViewBrowserSession implements BrowserSession {
         BrowserUrlPolicy.checkBaseUrl<List<BrowserCookie>>(url, 'getCookies');
     if (refused != null) return refused;
     final BrowserPendingOp<List<BrowserCookie>> op = _ops.track<List<BrowserCookie>>('getCookies', cancel);
-    if (_host.activeStorageSource != source) {
-      op.settle(const BrowserCompleted<List<BrowserCookie>>(<BrowserCookie>[]));
-      return op.future;
-    }
     unawaited(() async {
       try {
-        op.settle(BrowserCompleted<List<BrowserCookie>>(await readInAppWebViewCookies(url)));
+        final BrowserOutcome<List<BrowserCookie>> outcome = await _host.runWithOwnedStorage<List<BrowserCookie>>(
+          source,
+          () => _host.readCookies(url),
+          checkAlive: () => _checkOpAlive<List<BrowserCookie>>(op, cancel),
+        );
+        op.settle(outcome);
       } on Object catch (e) {
         op.settle(
           BrowserCapabilityUnavailable<List<BrowserCookie>>(
@@ -467,10 +521,12 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     final BrowserPendingOp<void> op = _ops.track<void>('setCookie', cancel);
     unawaited(() async {
       try {
-        await _host.ensureStorageOwner(source);
-        if (op.isSettled) return;
-        await writeInAppWebViewCookie(url, cookie);
-        op.settle(const BrowserCompleted<void>(null));
+        final BrowserOutcome<void> outcome = await _host.runWithOwnedStorage<void>(
+          source,
+          () => _host.writeCookie(url, cookie),
+          checkAlive: () => _checkOpAlive<void>(op, cancel),
+        );
+        op.settle(outcome);
       } on Object catch (e) {
         op.settle(
           BrowserCapabilityUnavailable<void>(
@@ -536,24 +592,34 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     }
     final BrowserPendingOp<void> interaction = _interaction = BrowserPendingOp<void>(
       'showForInteraction',
-      onCancel: () => _visible.value = false,
+      onCancel: () => _setVisible(false),
     )..bindCancellation(cancel);
-    _visible.value = true;
+    _setVisible(true);
     final timer = Timer(timeout, () {
       if (interaction.needInteraction('Interaction timed out after $timeout')) {
-        _visible.value = false;
+        _setVisible(false);
       }
     });
     try {
       return await interaction.future;
     } finally {
       timer.cancel();
-      _visible.value = false;
+      _setVisible(false);
     }
   }
 
+  void _setVisible(bool value) {
+    if (!_visibleDisposed) _visible.value = value;
+  }
+
+  void _disposeVisible() {
+    if (_visibleDisposed) return;
+    _visibleDisposed = true;
+    _visible.dispose();
+  }
+
   void dismissInteraction(BrowserOutcome<void> outcome) {
-    _visible.value = false;
+    _setVisible(false);
     _interaction?.settle(outcome);
   }
 
@@ -562,38 +628,113 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     dismissInteraction(BrowserCancelled<void>(reason));
   }
 
-  Future<BrowserOutcome<void>> closeWithReason(String reason) async {
-    if (isClosed) return const BrowserCompleted<void>(null);
-    _closedReason = reason;
-    _host.removeSession(this);
-    cancelAllOperations(reason);
-    _channels.clear();
-    _overlayEntry?.remove();
-    _overlayEntry = null;
-    final HeadlessInAppWebView? headless = _headless;
-    _headless = null;
-    if (headless != null) {
+  Future<void> _quiesceController(InAppWebViewController controller) async {
+    Future<void> runStep(String label, Future<void> Function() step) async {
       try {
-        await headless.dispose();
+        await step().timeout(_quiesceStepTimeout);
       } on Object catch (e) {
-        _host.log('dispose headless $id failed: $e');
+        _host.log('quiesce $label for $id failed: $e');
       }
     }
-    _visible.dispose();
-    _controller = null;
+
+    await runStep('stopLoading', controller.stopLoading);
+    await runStep(
+      'about:blank',
+      () => controller.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))),
+    );
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      // Use per-WebView WebView.onPause() rather than WebView.pauseTimers(),
+      // which is process-global on Android and would freeze sibling or future
+      // WebViews, and avoid iOS pauseTimers(), which runs alert() and holds
+      // WKUIDelegate completion handlers across teardown.
+      await runStep('pause', controller.pause);
+    }
+  }
+
+  Future<void> _teardown(String reason) async {
     try {
-      await CookieManager.instance().deleteAllCookies();
-      await wipeInAppWebStorage();
-      if (_host.activeStorageSource == source) {
-        _host.activeStorageSource = null;
+      cancelAllOperations(reason);
+      _channels.clear();
+      final InAppWebViewController? controller = _controller;
+      if (controller != null) {
+        await _quiesceController(controller);
       }
-      return const BrowserCompleted<void>(null);
-    } on Object catch (e) {
-      return BrowserCapabilityUnavailable<void>(
-        'close',
-        'Storage deletion not confirmed: $e',
-      );
+      final OverlayEntry? overlayEntry = _overlayEntry;
+      _overlayEntry = null;
+      if (overlayEntry != null) {
+        try {
+          overlayEntry.remove();
+        } on Object catch (e) {
+          _host.log('remove overlay $id failed: $e');
+        }
+      }
+      final HeadlessInAppWebView? headless = _headless;
+      _headless = null;
+      if (headless != null) {
+        try {
+          await headless.dispose();
+        } on Object catch (e) {
+          _host.log('dispose headless $id failed: $e');
+        }
+      }
+      _disposeVisible();
+      _controller = null;
+      if (overlayEntry != null) {
+        try {
+          await _host.awaitOverlayTeardown();
+        } on Object catch (e) {
+          _host.log('await overlay teardown for $id failed: $e');
+        }
+      }
+    } finally {
+      _host.removeSession(this);
+      try {
+        await _host.releaseOfflineNetworkGuard();
+      } on Object catch (e) {
+        _host.log('release offline guard for $id failed: $e');
+      }
     }
+  }
+
+  Future<BrowserOutcome<void>> _ensureStorageWiped() {
+    final Future<BrowserOutcome<void>>? existing = _wipeFuture;
+    if (existing != null) return existing;
+    final completer = Completer<BrowserOutcome<void>>();
+    final Future<BrowserOutcome<void>> attempt = completer.future;
+    _wipeFuture = attempt;
+    unawaited(() async {
+      try {
+        await _host.wipeStorageOnSessionClose(source);
+        completer.complete(const BrowserCompleted<void>(null));
+      } on Object catch (e) {
+        if (identical(_wipeFuture, attempt)) {
+          _wipeFuture = null;
+        }
+        completer.complete(
+          BrowserCapabilityUnavailable<void>(
+            'close',
+            'Storage deletion not confirmed: $e',
+          ),
+        );
+      }
+    }());
+    return attempt;
+  }
+
+  Future<BrowserOutcome<void>> closeWithReason(
+    String reason, {
+    bool wipeStorage = true,
+  }) async {
+    Future<void>? teardown = _teardownFuture;
+    if (teardown == null) {
+      _closedReason = reason;
+      teardown = _teardownFuture = _teardown(reason);
+    }
+    await teardown;
+    if (!wipeStorage) {
+      return const BrowserCompleted<void>(null);
+    }
+    return _ensureStorageWiped();
   }
 
   @override

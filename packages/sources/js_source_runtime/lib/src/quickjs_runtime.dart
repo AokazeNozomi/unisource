@@ -142,6 +142,10 @@ final class SourceJsRuntime {
     }
   }
 
+  /// Whether an operation deadline is currently active on this runtime.
+  @internal
+  bool get hasActiveOperation => _deadlineNs != null;
+
   /// The deadline in force now: while paused, the remaining budget counted
   /// from this moment.
   @internal
@@ -347,41 +351,76 @@ final class SourceJsRuntime {
 
   /// The failure for a rejected result promise, keeping host error details.
   JsRuntimeException rejectionFailure(JsValue reason) {
-    Object? data;
-    try {
-      data = context.toDart(reason, maxDepth: 4);
-    } on Object {
-      data = null;
-    }
-    if (data is Map<String, Object?>) {
-      final String errorName = data['name'] as String? ?? 'Error';
-      final String message = data['message']?.toString() ?? data.toString();
-      final JsValue details = reason.kind == JsValueKind.error ? reason.getProperty('details') : context.undefined();
-      Object? detailData;
-      try {
-        detailData = context.toDart(details);
-      } on Object {
-        detailData = null;
-      } finally {
-        details.dispose();
-      }
-      final suffix = detailData == null ? '' : ' $detailData';
-      return JsRuntimeException(
-        SourceErrorFailure('$errorName: $message$suffix'),
-        reason: JsFailureReason.sourceError,
-        stack: data['stack'] as String?,
+    final JsRuntimeException? interrupted = interruptFailure();
+    if (interrupted != null) return interrupted;
+    final int? activeDeadline = _deadlineNs;
+    if (activeDeadline != null && QuickJs.nowNanoseconds() >= currentDeadlineNs) {
+      return const JsRuntimeException(
+        TimeoutFailure('The operation exceeded its deadline'),
+        reason: JsFailureReason.deadline,
       );
     }
-    String text;
-    try {
-      text = reason.toDartString();
-    } on JsException {
-      text = '<unprintable rejection>';
+    final int? previousDeadline = _runtime.deadlineNanoseconds;
+    final bool applyDeadline = previousDeadline == null && activeDeadline != null;
+    if (applyDeadline) {
+      _runtime.deadlineNanoseconds = currentDeadlineNs;
     }
-    return JsRuntimeException(
-      SourceErrorFailure('Promise rejected: $text'),
-      reason: JsFailureReason.sourceError,
-    );
+    try {
+      Object? data;
+      try {
+        data = context.toDart(reason, maxDepth: 4);
+      } on Object {
+        final JsRuntimeException? after = interruptFailure();
+        if (after != null) return after;
+        data = null;
+      }
+      final JsRuntimeException? afterToDart = interruptFailure();
+      if (afterToDart != null) return afterToDart;
+      if (data is Map<String, Object?>) {
+        final String errorName = data['name'] as String? ?? 'Error';
+        final String message = data['message']?.toString() ?? data.toString();
+        JsValue? details;
+        Object? detailData;
+        try {
+          if (reason.kind == JsValueKind.error) {
+            details = reason.getProperty('details');
+            detailData = context.toDart(details);
+          }
+        } on Object {
+          final JsRuntimeException? after = interruptFailure();
+          if (after != null) return after;
+          detailData = null;
+        } finally {
+          details?.dispose();
+        }
+        final JsRuntimeException? afterDetails = interruptFailure();
+        if (afterDetails != null) return afterDetails;
+        final suffix = detailData == null ? '' : ' $detailData';
+        return JsRuntimeException(
+          SourceErrorFailure('$errorName: $message$suffix'),
+          reason: JsFailureReason.sourceError,
+          stack: data['stack'] as String?,
+        );
+      }
+      String text;
+      try {
+        text = reason.toDartString();
+      } on JsException {
+        final JsRuntimeException? after = interruptFailure();
+        if (after != null) return after;
+        text = '<unprintable rejection>';
+      }
+      final JsRuntimeException? afterText = interruptFailure();
+      if (afterText != null) return afterText;
+      return JsRuntimeException(
+        SourceErrorFailure('Promise rejected: $text'),
+        reason: JsFailureReason.sourceError,
+      );
+    } finally {
+      if (applyDeadline && !_closed) {
+        _runtime.deadlineNanoseconds = previousDeadline;
+      }
+    }
   }
 
   /// Sets `globalThis[path]`, creating intermediate objects; consumes [value].

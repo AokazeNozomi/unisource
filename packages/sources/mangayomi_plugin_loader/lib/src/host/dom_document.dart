@@ -1,5 +1,6 @@
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
+import 'package:mangayomi_plugin_loader/src/host/text_helpers.dart';
 import 'package:pseudom/pseudom.dart' as pseudom;
 import 'package:xpath_selector/xpath_selector.dart';
 import 'package:xpath_selector_html_parser/xpath_selector_html_parser.dart';
@@ -126,16 +127,24 @@ void ensureMangayomiPseudoSelectors() {
   };
   pseudom.PseudoSelector.handlers['matches'] = (Element element, String? args) {
     if (args == null) return false;
+    final String text = element.text;
+    if (text.length > MangayomiTextHelpers.maxRegexInputLength) return false;
+    final RegExp? regex = MangayomiTextHelpers.compileSafeRegExp(args, caseSensitive: false);
+    if (regex == null) return false;
     try {
-      return RegExp(args, caseSensitive: false).hasMatch(element.text);
+      return regex.hasMatch(text);
     } on Object {
       return false;
     }
   };
   pseudom.PseudoSelector.handlers['matchesOwn'] = (Element element, String? args) {
     if (args == null) return false;
+    final String text = wholeOwnText(element);
+    if (text.length > MangayomiTextHelpers.maxRegexInputLength) return false;
+    final RegExp? regex = MangayomiTextHelpers.compileSafeRegExp(args, caseSensitive: false);
+    if (regex == null) return false;
     try {
-      return RegExp(args, caseSensitive: false).hasMatch(wholeOwnText(element));
+      return regex.hasMatch(text);
     } on Object {
       return false;
     }

@@ -43,6 +43,10 @@ pub struct NodeEntry {
     pub node_id: NodeId,
     pub doc_handle: i64,
     pub is_text: bool,
+    /// True when this node owns a synthetic single-node `DocEntry` (created via
+    /// `scraper_create_element` / `scraper_create_text_node`) that must be freed
+    /// when this handle is freed.
+    pub owns_doc: bool,
 }
 
 #[derive(Default)]
@@ -91,7 +95,12 @@ pub fn store_nodes(entries: Vec<NodeEntry>) -> Vec<i64> {
         .collect()
 }
 
-pub fn store_node_list(entries: Vec<NodeEntry>) -> i64 {
+pub fn store_node_list(mut entries: Vec<NodeEntry>) -> i64 {
+    // Entries stored in node lists are borrowed references and never transfer
+    // ownership of a synthetic single-node document.
+    for entry in &mut entries {
+        entry.owns_doc = false;
+    }
     let handle = next_handle();
     lock_store().node_lists.insert(handle, entries);
     handle
@@ -153,14 +162,29 @@ pub fn get_node_list(handle: i64) -> Option<Vec<NodeEntry>> {
     lock_store().node_lists.get(&handle).cloned()
 }
 
-/// Free a handle from any store. When freeing a document handle, also remove
-/// any node entries referencing that document.
+fn purge_document(store: &mut HandleStore, doc_handle: i64) {
+    store.documents.remove(&doc_handle);
+    store.nodes.retain(|_, entry| entry.doc_handle != doc_handle);
+    store.node_lists.retain(|_, list| {
+        let before = list.len();
+        list.retain(|entry| entry.doc_handle != doc_handle);
+        before == 0 || !list.is_empty()
+    });
+}
+
+/// Free a handle from any store. When freeing a document handle (or a node that
+/// owns a synthetic single-node document), also remove any node entries and
+/// prune node list entries referencing that document.
 pub fn free_handle(handle: i64) {
     let mut store = lock_store();
-    if store.documents.remove(&handle).is_some() {
-        store.nodes.retain(|_, entry| entry.doc_handle != handle);
+    if store.documents.contains_key(&handle) {
+        purge_document(&mut store, handle);
     }
-    store.nodes.remove(&handle);
+    if let Some(entry) = store.nodes.remove(&handle) {
+        if entry.owns_doc {
+            purge_document(&mut store, entry.doc_handle);
+        }
+    }
     store.node_lists.remove(&handle);
 }
 
@@ -175,4 +199,14 @@ pub fn release_all() {
 /// Check if a handle is a document.
 pub fn is_document(handle: i64) -> bool {
     lock_store().documents.contains_key(&handle)
+}
+
+#[cfg(test)]
+pub fn contains_document(handle: i64) -> bool {
+    lock_store().documents.contains_key(&handle)
+}
+
+#[cfg(test)]
+pub fn contains_node_list(handle: i64) -> bool {
+    lock_store().node_lists.contains_key(&handle)
 }

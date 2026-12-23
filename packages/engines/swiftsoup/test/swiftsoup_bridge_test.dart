@@ -144,8 +144,12 @@ void main() {
     check(_str(SwiftSoupBridge.text(doc))).isNull();
 
     final int doc2 = SwiftSoupBridge.parse(_ns('<p>y</p>'), baseUri: _ns(''));
-    check(doc2).isGreaterThan(0);
+    // Handle IDs must never reset/reuse after releaseAll().
+    check(doc2).isGreaterThan(p);
+    // Global dispose() is a no-op so one session cannot wipe another's handles.
     SwiftSoupBridge.dispose();
+    check(_str(SwiftSoupBridge.text(doc2))).equals('y');
+    SwiftSoupBridge.free(doc2);
     check(_str(SwiftSoupBridge.text(doc2))).isNull();
 
     check(SwiftSoupBridge.select(9999, selector: _ns('p'))).equals(-1);

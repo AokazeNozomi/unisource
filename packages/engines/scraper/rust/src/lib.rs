@@ -53,6 +53,7 @@ fn node_to_entry(node_ref: &NodeRef<Node>, doc_handle: i64) -> NodeEntry {
         node_id: node_ref.id(),
         doc_handle,
         is_text,
+        owns_doc: false,
     }
 }
 
@@ -110,6 +111,7 @@ fn select_matching_entries(
                     node_id: el.id(),
                     doc_handle: handle,
                     is_text: false,
+                    owns_doc: false,
                 });
             if first_only {
                 iter.take(1).collect()
@@ -131,6 +133,7 @@ fn select_matching_entries(
                     node_id: el_ref.id(),
                     doc_handle: entry.doc_handle,
                     is_text: false,
+                    owns_doc: false,
                 });
                 if first_only {
                     return entries;
@@ -143,6 +146,7 @@ fn select_matching_entries(
                     node_id: el.id(),
                     doc_handle: entry.doc_handle,
                     is_text: false,
+                    owns_doc: false,
                 });
             if first_only {
                 if let Some(first) = iter.into_iter().next() {
@@ -583,6 +587,7 @@ pub unsafe extern "C" fn scraper_parent(handle: i64) -> i64 {
                     node_id: parent.id(),
                     doc_handle: entry.doc_handle,
                     is_text: false,
+                    owns_doc: false,
                 })
             } else {
                 None
@@ -609,6 +614,7 @@ pub unsafe extern "C" fn scraper_children(handle: i64) -> i64 {
                             node_id: child.id(),
                             doc_handle: handle,
                             is_text: false,
+                            owns_doc: false,
                         })
                         .collect::<Vec<NodeEntry>>(),
                 )
@@ -623,6 +629,7 @@ pub unsafe extern "C" fn scraper_children(handle: i64) -> i64 {
                             node_id: child.id(),
                             doc_handle: entry.doc_handle,
                             is_text: false,
+                            owns_doc: false,
                         })
                         .collect::<Vec<NodeEntry>>(),
                 )
@@ -645,6 +652,7 @@ pub unsafe extern "C" fn scraper_next_sibling(handle: i64) -> i64 {
                         node_id: s.id(),
                         doc_handle: entry.doc_handle,
                         is_text: false,
+                        owns_doc: false,
                     });
                 }
                 sib = s.next_sibling();
@@ -668,6 +676,7 @@ pub unsafe extern "C" fn scraper_prev_sibling(handle: i64) -> i64 {
                         node_id: s.id(),
                         doc_handle: entry.doc_handle,
                         is_text: false,
+                        owns_doc: false,
                     });
                 }
                 sib = s.prev_sibling();
@@ -695,6 +704,7 @@ pub unsafe extern "C" fn scraper_siblings(handle: i64) -> i64 {
                         node_id: child.id(),
                         doc_handle: entry.doc_handle,
                         is_text: false,
+                        owns_doc: false,
                     })
                     .collect::<Vec<NodeEntry>>(),
             )
@@ -886,6 +896,7 @@ pub unsafe extern "C" fn scraper_text_node_handles(
                             node_id: child.id(),
                             doc_handle: handle,
                             is_text: true,
+                            owns_doc: false,
                         })
                         .collect::<Vec<NodeEntry>>(),
                 )
@@ -900,6 +911,7 @@ pub unsafe extern "C" fn scraper_text_node_handles(
                             node_id: child.id(),
                             doc_handle: entry.doc_handle,
                             is_text: true,
+                            owns_doc: false,
                         })
                         .collect::<Vec<NodeEntry>>(),
                 )
@@ -994,6 +1006,7 @@ pub unsafe extern "C" fn scraper_create_element(tag: *const c_char) -> i64 {
             node_id: el_id,
             doc_handle,
             is_text: false,
+            owns_doc: true,
         })
     })
 }
@@ -1021,6 +1034,7 @@ pub unsafe extern "C" fn scraper_create_text_node(text: *const c_char) -> i64 {
             node_id: text_id,
             doc_handle,
             is_text: true,
+            owns_doc: true,
         })
     })
 }
@@ -1343,6 +1357,112 @@ mod tests {
 
         unsafe {
             scraper_free(doc);
+        }
+    }
+
+    #[test]
+    fn deeply_nested_html_mutation_does_not_stack_overflow() {
+        // Run on a thread with a modest stack to ensure iterative traversal
+        // cannot trigger a native stack overflow even on 5,000 nested elements.
+        let handle = thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| unsafe {
+                let base = CString::new("").unwrap();
+                let root_html = CString::new("<section id=\"root\"><p>anchor</p></section>").unwrap();
+                let doc = scraper_parse_fragment(root_html.as_ptr(), base.as_ptr());
+                assert!(doc > 0);
+                let sel = CString::new("#root").unwrap();
+                let root = scraper_select_first(doc, sel.as_ptr());
+                assert!(root > 0);
+
+                let deep = format!(
+                    "{}leaf{}",
+                    "<div>".repeat(5000),
+                    "</div>".repeat(5000),
+                );
+                let deep_c = CString::new(deep).unwrap();
+
+                // Exercise append, prepend, and set_html on 5,000 nested divs.
+                mutation::scraper_append(root, deep_c.as_ptr());
+                mutation::scraper_prepend(root, deep_c.as_ptr());
+                mutation::scraper_set_html(root, deep_c.as_ptr());
+
+                let inner = take_string(scraper_inner_html(root)).unwrap();
+                assert!(inner.starts_with("<div>"));
+                // Verify nesting depth is bounded by MAX_DOM_DEPTH rather than 5,000.
+                let open_divs = inner.matches("<div>").count();
+                assert!(open_divs > 0 && open_divs <= 513);
+
+                scraper_free(root);
+                scraper_free(doc);
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn synthetic_node_free_releases_doc_and_prunes_node_lists() {
+        unsafe {
+            let tag = CString::new("div").unwrap();
+            let synth_el = scraper_create_element(tag.as_ptr());
+            assert!(synth_el > 0);
+            let synth_doc = handle_store::get_node(synth_el).unwrap().doc_handle;
+            assert!(handle_store::contains_document(synth_doc));
+
+            // Append a child inside the synthetic element and get a handle to it.
+            let child_html = CString::new("<span>nested</span>").unwrap();
+            mutation::scraper_append(synth_el, child_html.as_ptr());
+            let span_sel = CString::new("span").unwrap();
+            let child_handle = scraper_select_first(synth_el, span_sel.as_ptr());
+            assert!(child_handle > 0);
+
+            // Create a real document for a mixed list and an unrelated empty list.
+            let real_html = CString::new("<p>keep</p>").unwrap();
+            let empty = CString::new("").unwrap();
+            let real_doc = scraper_parse_fragment(real_html.as_ptr(), empty.as_ptr());
+            let p_sel = CString::new("p").unwrap();
+            let real_p = scraper_select_first(real_doc, p_sel.as_ptr());
+            let missing_sel = CString::new("article").unwrap();
+            let unrelated_empty = scraper_select(real_doc, missing_sel.as_ptr());
+            assert_eq!(scraper_list_size(unrelated_empty), 0);
+
+            // Node list containing only the synthetic element.
+            let synth_only_list = scraper_create_elements(&synth_el as *const i64, 1);
+            assert!(handle_store::contains_node_list(synth_only_list));
+
+            // Mixed list containing both the real element and the synthetic element.
+            let mixed_handles = [real_p, synth_el];
+            let mixed_list = scraper_create_elements(mixed_handles.as_ptr(), 2);
+            assert_eq!(scraper_list_size(mixed_list), 2);
+
+            // Freeing a borrowed handle obtained from a node list must NOT destroy the synthetic doc.
+            let borrowed = scraper_list_get(synth_only_list, 0);
+            assert!(borrowed > 0);
+            scraper_free(borrowed);
+            assert!(handle_store::contains_document(synth_doc));
+
+            // Freeing the owning synthetic element must free its synthetic DocEntry,
+            // derived child nodes, and prune node lists referencing that document.
+            scraper_free(synth_el);
+            assert!(!handle_store::contains_document(synth_doc));
+            assert!(handle_store::get_node(child_handle).is_none());
+            assert!(!handle_store::contains_node_list(synth_only_list));
+            assert_eq!(scraper_list_size(mixed_list), 1);
+            assert_eq!(scraper_list_size(unrelated_empty), 0);
+
+            // Also verify synthetic text nodes free their backing DocEntry.
+            let txt = CString::new("hello").unwrap();
+            let synth_text = scraper_create_text_node(txt.as_ptr());
+            assert!(synth_text > 0);
+            let text_doc = handle_store::get_node(synth_text).unwrap().doc_handle;
+            assert!(handle_store::contains_document(text_doc));
+            scraper_free(synth_text);
+            assert!(!handle_store::contains_document(text_doc));
+
+            scraper_free(mixed_list);
+            scraper_free(unrelated_empty);
+            scraper_free(real_p);
+            scraper_free(real_doc);
         }
     }
 }

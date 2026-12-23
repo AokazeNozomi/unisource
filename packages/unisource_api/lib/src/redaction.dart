@@ -13,7 +13,7 @@ const String redactedPlaceholder = '[REDACTED]';
 /// Removes:
 /// - `Cookie`, `Set-Cookie`, `Authorization` and `Proxy-Authorization` values,
 ///   in header (`Name: value`), assignment (`name=value`) and JSON
-///   (`"name": "value"`) forms;
+///   (`"name": "value"`, `"name": ["value", ...]`, `"name": {...}`) forms;
 /// - credential URL components: user-info (`scheme://user:pass@host`) and the
 ///   values of credential-like query parameters;
 /// - every registered session secret, verbatim and URL-encoded.
@@ -56,13 +56,13 @@ class Redactor {
     'sig',
   ];
 
-  static final RegExp _jsonHeader = RegExp(
-    '("(?:${_headerNames.join('|')})"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"',
+  static final RegExp _jsonHeaderKey = RegExp(
+    '"(?:${_headerNames.join('|')})"\\s*:\\s*',
     caseSensitive: false,
   );
 
-  static final RegExp _headerLine = RegExp(
-    '\\b(${_headerNames.join('|')})(\\s*[:=]\\s*)[^\\r\\n]*',
+  static final RegExp _headerLinePrefix = RegExp(
+    '\\b(?:${_headerNames.join('|')})\\s*[:=]\\s*',
     caseSensitive: false,
   );
 
@@ -94,16 +94,141 @@ class Redactor {
       final String encodedFull = Uri.encodeComponent(secret);
       if (encodedFull != secret && encodedFull != encoded) out = out.replaceAll(encodedFull, redactedPlaceholder);
     }
-    out = out.replaceAllMapped(_jsonHeader, (Match m) => '${m[1]}"$redactedPlaceholder"');
-    out = out.replaceAllMapped(_headerLine, (Match m) {
-      // Skip JSON keys already handled by `_jsonHeader` (immediately preceded by `"`),
-      // without letting an earlier raw header escape when a later JSON header was redacted.
-      if (m.start > 0 && out[m.start - 1] == '"') return m[0]!;
-      return '${m[1]}${m[2]}$redactedPlaceholder';
-    });
+    out = _redactJsonHeaders(out);
+    out = _redactHeaderLines(out);
     out = out.replaceAllMapped(_userInfo, (Match m) => '${m[1]}$redactedPlaceholder@');
     out = out.replaceAllMapped(_queryCredential, (Match m) => '${m[1]}$redactedPlaceholder');
     return out;
+  }
+
+  static String _redactHeaderLines(String input) {
+    final out = StringBuffer();
+    var cursor = 0;
+    while (cursor < input.length) {
+      final Iterator<RegExpMatch> it = _headerLinePrefix.allMatches(input, cursor).iterator;
+      if (!it.moveNext()) break;
+      final RegExpMatch match = it.current;
+      out.write(input.substring(cursor, match.end));
+      out.write(redactedPlaceholder);
+      if (match.start > 0 && input.codeUnitAt(match.start - 1) == 0x22 /* " */ ) {
+        cursor = _scanQuotedHeaderValueEnd(input, match.end);
+      } else {
+        cursor = _scanLineEnd(input, match.end);
+      }
+    }
+    if (cursor == 0) return input;
+    out.write(input.substring(cursor));
+    return out.toString();
+  }
+
+  /// Returns the index of the next unescaped `"` or line break (`\r`/`\n`) at
+  /// or after [start], or `input.length` if unterminated.
+  static int _scanQuotedHeaderValueEnd(String input, int start) {
+    var i = start;
+    while (i < input.length) {
+      final int ch = input.codeUnitAt(i);
+      if (ch == 0x0A /* \n */ || ch == 0x0D /* \r */ ) return i;
+      if (ch == 0x5C /* \ */ ) {
+        if (i + 1 < input.length) {
+          final int next = input.codeUnitAt(i + 1);
+          if (next == 0x0A || next == 0x0D) return i + 1;
+          i += 2;
+          continue;
+        }
+        return input.length;
+      }
+      if (ch == 0x22 /* " */ ) return i;
+      i++;
+    }
+    return input.length;
+  }
+
+  /// Returns the index of the next `\r` or `\n` at or after [start], or
+  /// `input.length` if none.
+  static int _scanLineEnd(String input, int start) {
+    var i = start;
+    while (i < input.length) {
+      final int ch = input.codeUnitAt(i);
+      if (ch == 0x0A /* \n */ || ch == 0x0D /* \r */ ) return i;
+      i++;
+    }
+    return input.length;
+  }
+
+  static String _redactJsonHeaders(String input) {
+    final out = StringBuffer();
+    var cursor = 0;
+    while (cursor < input.length) {
+      final Iterator<RegExpMatch> it = _jsonHeaderKey.allMatches(input, cursor).iterator;
+      if (!it.moveNext()) break;
+      final RegExpMatch match = it.current;
+      out.write(input.substring(cursor, match.end));
+      final int valueStart = match.end;
+      if (valueStart >= input.length) {
+        cursor = valueStart;
+        break;
+      }
+      final int ch = input.codeUnitAt(valueStart);
+      if (ch == 0x22 /* " */ ) {
+        cursor = _scanJsonString(input, valueStart);
+        out.write('"$redactedPlaceholder"');
+      } else if (ch == 0x5B /* [ */ ) {
+        final int end = _scanJsonComposite(input, valueStart, 0x5B, 0x5D);
+        final bool isEmptyArray =
+            end > valueStart + 1 &&
+            input.codeUnitAt(end - 1) == 0x5D &&
+            input.substring(valueStart + 1, end - 1).trim().isEmpty;
+        out.write(isEmptyArray ? '[]' : '["$redactedPlaceholder"]');
+        cursor = end;
+      } else if (ch == 0x7B /* { */ ) {
+        cursor = _scanJsonComposite(input, valueStart, 0x7B, 0x7D);
+        out.write('"$redactedPlaceholder"');
+      } else {
+        cursor = valueStart;
+      }
+    }
+    if (cursor == 0) return input;
+    out.write(input.substring(cursor));
+    return out.toString();
+  }
+
+  /// Returns the index immediately after the closing `"` of the JSON string
+  /// starting at [start], or `input.length` if unterminated.
+  static int _scanJsonString(String input, int start) {
+    int i = start + 1;
+    while (i < input.length) {
+      final int ch = input.codeUnitAt(i);
+      if (ch == 0x5C /* \ */ ) {
+        i += 2;
+        continue;
+      }
+      if (ch == 0x22 /* " */ ) return i + 1;
+      i++;
+    }
+    return input.length;
+  }
+
+  /// Returns the index immediately after the matching [close] delimiter for
+  /// the JSON array/object starting with [open] at [start], or `input.length`
+  /// if unterminated.
+  static int _scanJsonComposite(String input, int start, int open, int close) {
+    var depth = 0;
+    var i = start;
+    while (i < input.length) {
+      final int ch = input.codeUnitAt(i);
+      if (ch == 0x22 /* " */ ) {
+        i = _scanJsonString(input, i);
+        continue;
+      }
+      if (ch == open) {
+        depth++;
+      } else if (ch == close) {
+        depth--;
+        if (depth == 0) return i + 1;
+      }
+      i++;
+    }
+    return input.length;
   }
 
   /// Redacts the kept head of a line that was cut at a size cap (the rest

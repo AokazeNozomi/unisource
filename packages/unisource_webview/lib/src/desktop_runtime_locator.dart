@@ -94,17 +94,19 @@ abstract final class DesktopBrowserPolicy {
   if (manifest == null || !manifest.existsSync()) {
     return (null, 'the desktop WebView helper is not installed (no ${RuntimeArtifactManifest.fileName})');
   }
+  final RuntimeArtifact artifact;
   final File helper;
   try {
-    final RuntimeArtifact? artifact = RuntimeArtifactManifest.load(
+    final RuntimeArtifact? found = RuntimeArtifactManifest.load(
       manifest,
     ).findForHost(RuntimeArtifactManifest.webviewHelper);
-    if (artifact == null) {
+    if (found == null) {
       return (
         null,
         '${manifest.path} lists no helper for ${RuntimeArtifactManifest.hostOs}-${RuntimeArtifactManifest.hostArch}',
       );
     }
+    artifact = found;
     helper = artifact.verifiedFile();
   } on RuntimeArtifactException catch (e) {
     return (null, e.message);
@@ -115,6 +117,7 @@ abstract final class DesktopBrowserPolicy {
     DesktopBrowserPort(
       DesktopWebViewConfig(
         helperExecutable: helper,
+        expectedSha256: artifact.sha256,
         dataRoot: dataRoot,
         startupTimeout: startupTimeout,
         shutdownGrace: shutdownGrace,

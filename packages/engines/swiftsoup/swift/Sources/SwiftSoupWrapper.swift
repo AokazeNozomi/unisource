@@ -585,16 +585,13 @@ private func _addNode(_ node: SwiftSoup.Node) -> Int32 {
             elementStore.removeAll()
             nodeListStore.removeAll()
             textNodeStore.removeAll()
-            nextHandle = 1
+            // Never reset nextHandle to avoid cross-isolate handle ID reuse.
         }
     }
 
     @objc public static func dispose() {
-        withStoreLock {
-            elementStore.removeAll()
-            nodeListStore.removeAll()
-            textNodeStore.removeAll()
-            nextHandle = 1
-        }
+        // Kept as a no-op for ABI compatibility: the handle store is process-global,
+        // so disposing one session must not wipe handles owned by unrelated isolates.
+        // Callers release their own handles via `free(_:)`.
     }
 }

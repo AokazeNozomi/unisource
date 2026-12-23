@@ -26,9 +26,16 @@ final class HostCallError implements Exception {
 
 /// Promise plumbing for one [SourceJsRuntime].
 final class PromiseBridge {
-  PromiseBridge(this._runtime);
+  PromiseBridge(this._runtime, {this.maxPendingHostCalls = defaultMaxPendingHostCalls});
+
+  /// Default maximum number of concurrent in-flight host calls per runtime.
+  static const int defaultMaxPendingHostCalls = 256;
 
   final SourceJsRuntime _runtime;
+
+  /// Maximum number of concurrent pending host calls permitted before excess
+  /// calls reject with `[resource-limit]`.
+  final int maxPendingHostCalls;
   final Map<int, _PendingHostCall> _pending = <int, _PendingHostCall>{};
   int _nextCallId = 1;
   Completer<void>? _progress;
@@ -51,6 +58,20 @@ final class PromiseBridge {
 
   JsValue _start(JsContext context, AsyncHostFunction function, List<Object?> args) {
     final JsPromiseCapability capability = context.newPromise();
+    if (_pending.length >= maxPendingHostCalls) {
+      final JsValue err = _errorValue(
+        context,
+        HostCallError('[resource-limit] Too many concurrent host calls (limit $maxPendingHostCalls)'),
+      );
+      try {
+        context.call(capability.reject, args: <JsValue>[err]).dispose();
+      } finally {
+        err.dispose();
+        capability.resolve.dispose();
+        capability.reject.dispose();
+      }
+      return capability.promise;
+    }
     final int id = _nextCallId++;
     _pending[id] = _PendingHostCall(capability.resolve, capability.reject);
     final Future<Object?> future;
@@ -72,6 +93,11 @@ final class PromiseBridge {
     final _PendingHostCall? call = _pending.remove(id);
     if (call == null) return;
     final JsContext context = _runtime.context;
+    final int? previousDeadline = _runtime.engine.deadlineNanoseconds;
+    final bool applyDeadline = previousDeadline == null && _runtime.hasActiveOperation;
+    if (applyDeadline) {
+      _runtime.engine.deadlineNanoseconds = _runtime.currentDeadlineNs;
+    }
     try {
       final JsValue argument = error == null ? context.fromDart(value) : _errorValue(context, error);
       try {
@@ -87,6 +113,9 @@ final class PromiseBridge {
         reason: JsFailureReason.sourceError,
       );
     } finally {
+      if (applyDeadline && !_runtime.isClosed) {
+        _runtime.engine.deadlineNanoseconds = previousDeadline;
+      }
       call.dispose();
       _signal();
     }

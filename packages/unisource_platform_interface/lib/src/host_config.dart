@@ -30,7 +30,7 @@ final class MangayomiHostConfig {
 final class BrowserHostOptions {
   const BrowserHostOptions({
     this.mobileConfig,
-    this.wipeOnStart = false,
+    this.wipeOnStart = true,
     this.bindToAppLifecycle = true,
     this.startupTimeout = const Duration(seconds: 60),
     this.shutdownGrace = const Duration(seconds: 10),
@@ -126,7 +126,7 @@ final class SourceRuntimeHostConfig {
            browserOptions ??
            BrowserHostOptions(
              mobileConfig: browserConfig,
-             wipeOnStart: wipeBrowserOnStart ?? false,
+             wipeOnStart: wipeBrowserOnStart ?? true,
              bindToAppLifecycle: bindBrowserToAppLifecycle ?? true,
              startupTimeout: browserStartupTimeout ?? const Duration(seconds: 60),
              shutdownGrace: browserShutdownGrace ?? const Duration(seconds: 10),

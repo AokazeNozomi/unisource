@@ -159,27 +159,131 @@
     }
   };
 
-  // Parses `Set-Cookie` header values the way the 0.9 reference polyfill does.
+  function normalizeDomain(raw) {
+    return String(raw || '').trim().replace(/^\./, '').toLowerCase();
+  }
+
+  function isIpAddress(host) {
+    return /^\d+(\.\d+){3}$/.test(host) || host.includes(':');
+  }
+
+  function isAllowedCookieDomain(requestHost, rawDomain) {
+    const host = String(requestHost || '').toLowerCase();
+    const domain = normalizeDomain(rawDomain);
+    if (!host || !domain) return false;
+    if (host === domain) return true;
+    // Reject single-label / TLD-like domains (e.g. ".com") and IP literals.
+    if (!domain.includes('.') || isIpAddress(host)) return false;
+    return host.endsWith('.' + domain);
+  }
+
+  function parseUrlParts(rawUrl) {
+    const s = String(rawUrl || '');
+    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/.exec(s);
+    const scheme = m ? m[1].toLowerCase() : '';
+    const host = H.hostOf(s).toLowerCase();
+    const path = m && m[3] && m[3].startsWith('/') ? m[3] : '/';
+    return { scheme, host, path };
+  }
+
+  function pathMatches(requestPath, cookiePath) {
+    const cp = cookiePath && String(cookiePath).startsWith('/') ? String(cookiePath) : '/';
+    const rp = requestPath && String(requestPath).startsWith('/') ? String(requestPath) : '/';
+    if (rp === cp) return true;
+    if (rp.startsWith(cp)) {
+      if (cp.endsWith('/')) return true;
+      if (rp[cp.length] === '/') return true;
+    }
+    return false;
+  }
+
+  function isCookieExpired(cookie, nowMs) {
+    if (!cookie || cookie.expires === undefined || cookie.expires === null) return false;
+    const t = cookie.expires instanceof Date ? cookie.expires.getTime() : Date.parse(String(cookie.expires));
+    return Number.isFinite(t) && t <= nowMs;
+  }
+
+  globalThis.__pbCookies = {
+    normalizeDomain,
+    isAllowedCookieDomain,
+    parseUrlParts,
+    pathMatches,
+    isCookieExpired,
+  };
+
+  // Parses `Set-Cookie` header values with RFC 6265 domain/path/secure/expiry
+  // validation so a host cannot poison cookies for unrelated or TLD domains.
   globalThis.__pbParseSetCookie = function (values, url) {
-    const host = H.hostOf(url);
+    const host = H.hostOf(url).toLowerCase();
+    const now = Date.now();
     const out = [];
     for (const raw of values || []) {
       const props = String(raw).split(';');
-      const [name, ...valueParts] = props.shift().split('=');
+      const first = props.shift();
+      const eq = first.indexOf('=');
+      if (eq <= 0) continue;
+      const name = first.slice(0, eq).trim();
+      const value = first.slice(eq + 1).trim();
+      if (!name) continue;
       let domain;
+      let hasDomain = false;
       let path;
       let expires;
+      let maxAge;
+      let secure = false;
+      let httpOnly = false;
       for (const p of props) {
-        const [attr, ...rest] = p.split('=');
-        const val = rest.join('=').trim();
-        switch (attr.trim().toLowerCase()) {
-          case 'expires': expires = new Date(val); break;
-          case 'max-age': expires = new Date(Date.now() + Number(val) * 1000); break;
-          case 'domain': domain = val.replace(/^\./, ''); break;
-          case 'path': path = val; break;
+        const idx = p.indexOf('=');
+        const attr = (idx < 0 ? p : p.slice(0, idx)).trim().toLowerCase();
+        const val = idx < 0 ? '' : p.slice(idx + 1).trim();
+        switch (attr) {
+          case 'expires': {
+            const d = new Date(val);
+            if (!isNaN(d.getTime())) expires = d;
+            break;
+          }
+          case 'max-age': {
+            if (/^-?\d+$/.test(val)) {
+              const secs = Number(val);
+              if (Number.isFinite(secs)) maxAge = secs;
+            }
+            break;
+          }
+          case 'domain':
+            hasDomain = true;
+            domain = val;
+            break;
+          case 'path':
+            if (val.startsWith('/')) path = val;
+            break;
+          case 'secure':
+            secure = true;
+            break;
+          case 'httponly':
+            httpOnly = true;
+            break;
         }
       }
-      out.push({ name: name.trim(), value: valueParts.join('=').trim(), domain: domain || host, path: path || '/', expires });
+      if (hasDomain) {
+        if (!isAllowedCookieDomain(host, domain)) continue;
+        domain = normalizeDomain(domain);
+      } else {
+        domain = host;
+      }
+      // RFC 6265: Max-Age takes precedence over Expires.
+      let effectiveExpires = expires;
+      if (maxAge !== undefined) {
+        effectiveExpires = maxAge <= 0 ? new Date(0) : new Date(now + maxAge * 1000);
+      }
+      out.push({
+        name,
+        value,
+        domain,
+        path: path || '/',
+        expires: effectiveExpires,
+        secure,
+        httpOnly,
+      });
     }
     return out;
   };
@@ -235,7 +339,15 @@
       const nextHeaders = toStrip.size > 0 ? stripHeaders(current.headers, toStrip) : { ...(current.headers || {}) };
       const nextCookies = sameOrigin ? { ...(current.cookies || {}) } : {};
       if (sameOrigin) {
-        for (const c of globalThis.__pbParseSetCookie(raw.setCookie, raw.url)) nextCookies[c.name] = c.value;
+        const nextParts = parseUrlParts(redirect);
+        const now = Date.now();
+        for (const c of globalThis.__pbParseSetCookie(raw.setCookie, raw.url)) {
+          if (isCookieExpired(c, now)) {
+            delete nextCookies[c.name];
+          } else if ((!c.secure || nextParts.scheme === 'https') && pathMatches(nextParts.path, c.path)) {
+            nextCookies[c.name] = c.value;
+          }
+        }
       }
       let proposed = {
         url: redirect,

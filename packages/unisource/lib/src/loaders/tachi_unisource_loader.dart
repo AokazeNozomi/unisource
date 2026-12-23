@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
+import 'package:unisource/src/loaders/bounded_http.dart';
 import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
 import 'package:unisource_runner/unisource_runner.dart';
@@ -52,9 +53,20 @@ final class TachiUnisourceLoader extends UnisourceLoader {
     final entries = <UnisourceCatalogEntry>[];
     for (final url in repositoryUrls) {
       if (cancel?.isCancelled ?? false) break;
+      final Uri repoUri;
+      try {
+        repoUri = Uri.parse(url);
+      } on FormatException catch (e) {
+        onWarning?.call('Invalid Tachi repository URL "$url": $e');
+        continue;
+      }
+      if (!isAllowedHttpUri(repoUri)) {
+        onWarning?.call('Disallowed Tachi repository URL "$url": only http and https URLs with a host are allowed');
+        continue;
+      }
       final TachiRepository repository;
       try {
-        repository = await _catalog.fetchRepository(Uri.parse(url));
+        repository = await _catalog.fetchRepository(repoUri);
       } on Exception catch (e) {
         onWarning?.call('Failed to fetch Tachi repository $url: $e');
         continue;
@@ -117,8 +129,18 @@ final class TachiUnisourceLoader extends UnisourceLoader {
     UnisourceCatalogEntry entry, {
     CancellationToken? cancel,
   }) async {
+    if (cancel?.isCancelled ?? false) {
+      return SourceFailed<Uint8List>(CancelledFailure(cancel!.reason ?? 'cancelled'));
+    }
     final _AdmittedTachi? admitted = _admitted[_keyOf(entry)];
     if (admitted == null) return SourceFailed<Uint8List>(_notAdmitted(entry));
+    if (!isAllowedHttpUri(admitted.choice.url)) {
+      return SourceFailed<Uint8List>(
+        SourceErrorFailure(
+          'Download of ${admitted.choice.url} rejected: only http and https URLs with a host are allowed',
+        ),
+      );
+    }
     try {
       return SourceSuccess<Uint8List>(await host.fetch(admitted.choice.url));
     } on Exception catch (e) {

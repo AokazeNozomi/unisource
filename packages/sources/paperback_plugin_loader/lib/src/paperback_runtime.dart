@@ -77,26 +77,40 @@ final class PaperbackHostBrowser {
 final class PaperbackSourceHost {
   PaperbackSourceHost({
     required this.runtime,
-    PaperbackHttp? http,
+    this.http,
     Future<Map<String, Object?>> Function(Map<String, Object?> wire, int maxBodyBytes)? fetch,
     this.browser,
     this.userAgent = paperbackDefaultUserAgent,
     void Function(String line)? log,
-  }) : _http = http,
-       _fetch =
-           fetch ?? ((Map<String, Object?> wire, int maxBodyBytes) => http!.exchange(wire, maxBodyBytes: maxBodyBytes)),
+  }) : _customFetch = fetch,
        _log = log ?? ((String _) {});
 
   final SourceJsRuntime runtime;
-  final PaperbackHttp? _http;
-  final Future<Map<String, Object?>> Function(Map<String, Object?> wire, int maxBodyBytes) _fetch;
+  final PaperbackHttp? http;
+  final Future<Map<String, Object?>> Function(Map<String, Object?> wire, int maxBodyBytes)? _customFetch;
   final PaperbackHostBrowser? browser;
   final String userAgent;
   final void Function(String line) _log;
 
+  static const int _maxWakeDelayMs = 60000;
+
   PaperbackApiFamily? _family;
   final Map<String, PaperbackLoadedSource> _sources = <String, PaperbackLoadedSource>{};
+  final Set<void Function()> _cancelWakeTimers = <void Function()>{};
   CancellationToken? _currentCancel;
+
+  /// Cancels any active `__pbHost.wake` timers (e.g. on dispose or op end).
+  void cancelPendingWakes() {
+    for (final void Function() cancel in _cancelWakeTimers.toList()) {
+      cancel();
+    }
+    _cancelWakeTimers.clear();
+  }
+
+  /// Disposes host-managed timers held outside QuickJS.
+  void dispose() {
+    cancelPendingWakes();
+  }
 
   /// The family admitted at [load].
   PaperbackApiFamily get family => _family ?? (throw StateError('No bundle loaded'));
@@ -256,11 +270,16 @@ final class PaperbackSourceHost {
   }
 
   Future<Object?> _op(String function, List<Object?> args, CancellationToken? cancel) async {
-    final int misses = _http?.captureMisses.length ?? 0;
-    final Object? reply = await runtime.call(function, args, cancel: cancel);
-    if (_http != null && _http.captureMisses.length > misses) {
+    final int misses = http?.captureMisses.length ?? 0;
+    final Object? reply;
+    try {
+      reply = await withCancel(cancel, () => runtime.call(function, args, cancel: cancel));
+    } finally {
+      cancelPendingWakes();
+    }
+    if (http != null && http!.captureMisses.length > misses) {
       throw PaperbackRuntimeException(
-        SourceErrorFailure('No committed capture for: ${_http.captureMisses.sublist(misses).join(', ')}'),
+        SourceErrorFailure('No committed capture for: ${http!.captureMisses.sublist(misses).join(', ')}'),
         reason: PaperbackFailureReason.sourceError,
       );
     }
@@ -296,12 +315,44 @@ final class PaperbackSourceHost {
     runtime.bridge.registerAsync('__pbHost.fetch', (List<Object?> args) {
       final Object? wire = args.isEmpty ? null : args.first;
       if (wire is! Map<String, Object?>) throw const HostCallError('fetch expects an object');
-      return _fetch(wire, runtime.limits.memoryLimitBytes);
+      final int maxBytes = runtime.limits.memoryLimitBytes;
+      final Future<Map<String, Object?>> Function(Map<String, Object?>, int)? custom = _customFetch;
+      if (custom != null) return custom(wire, maxBytes);
+      return http!.exchange(wire, maxBodyBytes: maxBytes, cancel: _currentCancel);
     });
-    runtime.bridge.registerAsync('__pbHost.wake', (List<Object?> args) async {
-      final num ms = args.isEmpty ? 0 : (args.first as num? ?? 0);
-      await Future<void>.delayed(Duration(microseconds: (ms * 1000).round()));
-      return null;
+    runtime.bridge.registerAsync('__pbHost.wake', (List<Object?> args) {
+      final Object? raw = args.isEmpty ? null : args.first;
+      final int delayUs;
+      if (raw is! num || !raw.isFinite || raw <= 0) {
+        delayUs = 0;
+      } else if (raw >= _maxWakeDelayMs) {
+        delayUs = _maxWakeDelayMs * 1000;
+      } else {
+        delayUs = (raw * 1000).round();
+      }
+      final CancellationToken? cancel = _currentCancel;
+      if (cancel != null && cancel.isCancelled) {
+        return Future<Object?>.error(HostCallError('[cancelled] ${cancel.reason ?? 'wake cancelled'}'));
+      }
+      final completer = Completer<Object?>();
+      late final Timer timer;
+      void cancelTimer() {
+        _cancelWakeTimers.remove(cancelTimer);
+        if (timer.isActive) timer.cancel();
+        if (!completer.isCompleted) {
+          completer.completeError(HostCallError('[cancelled] ${cancel?.reason ?? 'wake cancelled'}'));
+        }
+      }
+
+      timer = Timer(Duration(microseconds: delayUs), () {
+        _cancelWakeTimers.remove(cancelTimer);
+        if (!completer.isCompleted) completer.complete(null);
+      });
+      _cancelWakeTimers.add(cancelTimer);
+      if (cancel != null) {
+        unawaited(cancel.whenCancelled.then((_) => cancelTimer()));
+      }
+      return completer.future;
     });
     runtime.bridge.registerAsync('__pbHost.webview', (List<Object?> args) async {
       final PaperbackHostBrowser? b = browser;

@@ -20,11 +20,17 @@ Future<List<MVideo>> extractMp4Upload(
       final String unpacked = MangayomiJsUnpacker.unpackJsAndCombine(script);
       if (unpacked.isNotEmpty) script = unpacked;
     }
-    final RegExpMatch? srcMatch =
-        RegExp(r'src\s*:\s*"(https?://[^"]+\.mp4[^"]*)"').firstMatch(script) ??
-        RegExp(r'player\.src\("([^"]+)"\)').firstMatch(script);
+    String? matchedSrc;
+    for (final RegExpMatch match in RegExp(r'src\s*:\s*"(https?://[^"]+)"').allMatches(script)) {
+      final String candidate = match.group(1)!;
+      if (candidate.contains('.mp4')) {
+        matchedSrc = candidate;
+        break;
+      }
+    }
     final String videoUrl =
-        srcMatch?.group(1) ??
+        matchedSrc ??
+        RegExp(r'player\.src\("([^"]+)"\)').firstMatch(script)?.group(1) ??
         MangayomiTextHelpers.substringBefore(MangayomiTextHelpers.substringAfter(script, 'src: "'), '"');
     if (!videoUrl.startsWith('http')) return const <MVideo>[];
     final RegExpMatch? resMatch = RegExp(r'HEIGHT=(\d+)').firstMatch(script);

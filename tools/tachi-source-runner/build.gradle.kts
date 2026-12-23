@@ -70,7 +70,10 @@ dependencies {
     implementation(libs.okhttp.tls)
     implementation(libs.mockwebserver)
     implementation(libs.jsoup)
-    implementation(libs.injekt)
+    implementation(libs.injekt) {
+        exclude(group = "uy.kohesive.injekt", module = "injekt-core")
+    }
+    implementation(libs.injekt.api)
     implementation(libs.rxjava)
     implementation(libs.apksig)
     implementation(libs.dex2jar)

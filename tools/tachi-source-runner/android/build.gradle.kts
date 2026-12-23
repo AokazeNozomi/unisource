@@ -47,11 +47,13 @@ val sharedMain = listOf(
     "kotlin/extensions/SourceOperations.kt",
     "kotlin/host/HostExceptions.kt",
     "kotlin/host/HostInjekt.kt",
+    "kotlin/host/injekt/**",
     "kotlin/host/HostSettings.kt",
     "kotlin/host/InMemorySharedPreferences.kt",
     "kotlin/host/PackageCookieJar.kt",
     "kotlin/host/PackageEnvironment.kt",
     "kotlin/host/Sizing.kt",
+    "kotlin/host/WebViewStorageTracker.kt",
     "kotlin/host/tachiyomi/**",
     "kotlin/protocol/PackageRuntime.kt",
     "kotlin/protocol/Payloads.kt",
@@ -139,7 +141,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp-zstd:$okhttp")
     implementation("com.squareup.zstd:zstd-kmp-okio:0.4.0")
     implementation("org.jsoup:jsoup:1.22.2")
-    implementation("com.github.mihonapp:injekt:91edab2317")
+    implementation("com.github.mihonapp:injekt:91edab2317") {
+        exclude(group = "uy.kohesive.injekt", module = "injekt-core")
+    }
+    implementation("uy.kohesive.injekt:injekt-api:1.16.1")
     implementation("io.reactivex:rxjava:1.3.8")
     // APK v1-v4 signature verification and the binary manifest parser (pure Java).
     implementation("com.android.tools.build:apksig:9.5.1")

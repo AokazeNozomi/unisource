@@ -44,8 +44,13 @@ class Wasm3Runner implements WasmRunner {
   // Owns native trap strings returned from host callbacks until `call` unwinds.
   final _TrapBuffer _trapBuffer;
 
+  /// Default linear memory limit per runtime (64 MiB = 1024 WASM pages).
+  static const int defaultMemoryLimit = 64 * 1024 * 1024;
+
   int _callDepth = 0;
   bool _disposed = false;
+  bool _disposePending = false;
+  bool _nativeFreed = false;
 
   // ---------------------------------------------------------------------------
   // Static callback dispatch
@@ -122,12 +127,17 @@ class Wasm3Runner implements WasmRunner {
   /// return `int`, `double`, or `null`.
   ///
   /// [stackSize] is the wasm3 interpreter stack size in bytes (default 64 KB).
+  /// [memoryLimit] caps WASM linear memory in bytes (default 64 MiB).
   static Future<Wasm3Runner> fromBytes(
     Uint8List wasmBytes, {
     Map<String, Map<String, Function>> imports = const <String, Map<String, Function>>{},
     void Function(String message)? onLog,
     int stackSize = 64 * 1024,
+    int memoryLimit = defaultMemoryLimit,
   }) async {
+    if (memoryLimit <= 0 || memoryLimit > 0xffffffff) {
+      throw ArgumentError.value(memoryLimit, 'memoryLimit', 'must be between 1 and 0xffffffff bytes');
+    }
     final bindings = Wasm3Bindings();
     final ffi.Pointer<M3Environment> env = bindings.newEnvironment();
     if (env == ffi.nullptr) {
@@ -147,6 +157,7 @@ class Wasm3Runner implements WasmRunner {
       if (rt == ffi.nullptr) {
         throw const WasmRuntimeException('m3_NewRuntime failed');
       }
+      bindings.setMemoryLimit(rt, memoryLimit);
 
       // Copy WASM bytes into a native buffer. wasm3 requires the buffer to
       // remain valid for the lifetime of the module.
@@ -330,6 +341,9 @@ class Wasm3Runner implements WasmRunner {
       _callDepth--;
       if (_callDepth == 0) {
         _trapBuffer.clear();
+        if (_disposePending) {
+          _releaseNativeResources();
+        }
       }
     }
   }
@@ -384,6 +398,17 @@ class Wasm3Runner implements WasmRunner {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    if (_callDepth > 0) {
+      _disposePending = true;
+      return;
+    }
+    _releaseNativeResources();
+  }
+
+  void _releaseNativeResources() {
+    if (_nativeFreed) return;
+    _nativeFreed = true;
+    _disposePending = false;
 
     // Remove callback entries for this runner.
     for (final int id in _callbackIds) {

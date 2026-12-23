@@ -29,6 +29,9 @@ extension type _JSXMLHttpRequest._(JSObject _) implements JSObject {
 }
 
 const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'];
+const int _maxHttpResponseBytes = 32 * 1024 * 1024;
+const int _maxSleepSeconds = 30;
+const int _maxBusyWaitMs = 60000;
 
 /// Synchronous XHR — blocks the worker thread. This is fine in a Web Worker
 /// and is required because WASM host imports must return synchronously.
@@ -40,9 +43,13 @@ const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELET
   double timeout,
 ) {
   try {
+    final Uri? uri = Uri.tryParse(url);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || !uri.hasAuthority || uri.host.isEmpty) {
+      return (statusCode: -1, body: null, headers: const <String, String>{}, retryAfter: null);
+    }
     final String methodStr = (method >= 0 && method < _httpMethods.length) ? _httpMethods[method] : 'GET';
     final xhr = _JSXMLHttpRequest();
-    xhr.open(methodStr.toJS, url.toJS, false.toJS);
+    xhr.open(methodStr.toJS, uri.toString().toJS, false.toJS);
     xhr.responseType = 'arraybuffer'.toJS;
     for (final MapEntry<String, String> entry in headers.entries) {
       try {
@@ -60,6 +67,11 @@ const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELET
       xhr.send();
     }
     final int statusCode = xhr.status.toDartInt;
+    final String? contentLengthRaw = xhr.getResponseHeader('Content-Length'.toJS)?.toDart;
+    final int? declaredLength = contentLengthRaw == null ? null : int.tryParse(contentLengthRaw.trim());
+    if (declaredLength != null && declaredLength > _maxHttpResponseBytes) {
+      return (statusCode: -1, body: null, headers: const <String, String>{}, retryAfter: null);
+    }
     String? retryAfter;
     if (statusCode == 429) {
       retryAfter = xhr.getResponseHeader('Retry-After'.toJS)?.toDart;
@@ -67,7 +79,11 @@ const List<String> _httpMethods = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELET
     final JSAny? resp = xhr.response;
     Uint8List? responseBody;
     if (resp != null && !resp.isUndefinedOrNull) {
-      responseBody = (resp as JSArrayBuffer).toDart.asUint8List();
+      final Uint8List bytes = (resp as JSArrayBuffer).toDart.asUint8List();
+      if (bytes.lengthInBytes > _maxHttpResponseBytes) {
+        return (statusCode: -1, body: null, headers: const <String, String>{}, retryAfter: null);
+      }
+      responseBody = bytes;
     }
     // Parse response headers into a map (lowercased keys).
     final Map<String, String> respHeaders = _parseAllResponseHeaders(xhr.getAllResponseHeaders().toDart);
@@ -88,14 +104,18 @@ Map<String, String> _parseAllResponseHeaders(String raw) {
   return result;
 }
 
-/// Busy-wait sleep — blocks the worker thread.
+/// Busy-wait sleep — blocks the worker thread, clamped to `[0, 30]` seconds.
 void _busyWaitSleep(int seconds) {
-  _busyWaitMs(seconds * 1000);
+  final int clamped = seconds <= 0 ? 0 : (seconds > _maxSleepSeconds ? _maxSleepSeconds : seconds);
+  if (clamped <= 0) return;
+  _busyWaitMs(clamped * 1000);
 }
 
-/// Busy-wait for [ms] milliseconds — blocks the worker thread.
+/// Busy-wait for [ms] milliseconds — blocks the worker thread, clamped to `[0, 60000]` ms.
 void _busyWaitMs(int ms) {
-  final int endMs = DateTime.now().millisecondsSinceEpoch + ms;
+  if (ms <= 0) return;
+  final int clamped = ms > _maxBusyWaitMs ? _maxBusyWaitMs : ms;
+  final int endMs = DateTime.now().millisecondsSinceEpoch + clamped;
   while (DateTime.now().millisecondsSinceEpoch < endMs) {
     // spin
   }

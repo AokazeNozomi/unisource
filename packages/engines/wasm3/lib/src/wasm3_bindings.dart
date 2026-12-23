@@ -36,6 +36,12 @@ typedef IM3Function = ffi.Pointer<M3Function>;
 /// `M3Result` is `const char*` — null pointer means success.
 typedef M3Result = ffi.Pointer<ffi.Char>;
 
+@ffi.Native<ffi.Void Function(ffi.Pointer<M3Runtime>, ffi.Uint32)>(
+  assetId: 'package:wasm3/src/wasm3_bindings_generated.dart',
+  symbol: 'm3_SetMemoryLimit',
+)
+external void _m3SetMemoryLimit(ffi.Pointer<M3Runtime> iRuntime, int iMemoryLimitInBytes);
+
 // ---------------------------------------------------------------------------
 // Wasm3Bindings
 // ---------------------------------------------------------------------------
@@ -52,6 +58,8 @@ class Wasm3Bindings {
   // -- Runtime ---------------------------------------------------------------
 
   IM3Runtime newRuntime(IM3Environment env, int stackSize) => m3_NewRuntime(env, stackSize, ffi.nullptr);
+
+  void setMemoryLimit(IM3Runtime rt, int memoryLimitBytes) => _m3SetMemoryLimit(rt, memoryLimitBytes);
 
   void freeRuntime(IM3Runtime rt) => m3_FreeRuntime(rt);
 

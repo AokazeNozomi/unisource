@@ -26,6 +26,9 @@
 
 use std::{
   cell::{Cell, RefCell},
+  fs::{DirBuilder, File},
+  io::{ErrorKind, Read},
+  os::unix::fs::DirBuilderExt,
   path::{Path, PathBuf},
   rc::Rc,
 };
@@ -135,20 +138,51 @@ fn offline_rules_json() -> String {
   serde_json::Value::Array(rules).to_string()
 }
 
+/// Creates an exclusive `0700` directory with an unpredictable OS-random suffix
+/// inside [base], retrying on `AlreadyExists` so a pre-created path or symlink
+/// in a shared temp directory is never followed or reused.
+fn create_private_rule_store_dir(base: &Path) -> Result<PathBuf, String> {
+  let mut urandom = File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {e}"))?;
+  let mut rand_bytes = [0u8; 16];
+  for _ in 0..64 {
+    urandom.read_exact(&mut rand_bytes).map_err(|e| format!("cannot read random bytes: {e}"))?;
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+      use std::fmt::Write;
+      let _ = write!(&mut hex, "{b:02x}");
+    }
+    let candidate = base.join(format!("dwv-rules-{}-{hex}", std::process::id()));
+    match DirBuilder::new().mode(0o700).create(&candidate) {
+      Ok(()) => return Ok(candidate),
+      Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+      Err(e) => return Err(format!("cannot create private rule store: {e}")),
+    }
+  }
+  Err("cannot create a unique private rule store directory after 64 attempts".into())
+}
+
 /// Compiles the offline rule list before any session exists (fail closed:
 /// an error stops the helper). [dir] is the helper's data directory; without
-/// one a private temporary directory is used and deleted at exit.
+/// one a private `0700` temporary directory is created exclusively and deleted
+/// at exit.
 pub fn prepare_offline(dir: Option<&Path>) -> Result<(), String> {
   let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
   let store_dir = match dir {
-    Some(d) => d.join("content-rules"),
+    Some(d) => {
+      let target = d.join("content-rules");
+      DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&target)
+        .map_err(|e| format!("cannot create the rule store: {e}"))?;
+      target
+    }
     None => {
-      let d = std::env::temp_dir().join(format!("dwv-rules-{}", std::process::id()));
+      let d = create_private_rule_store_dir(&std::env::temp_dir())?;
       RULE_STORE.with(|s| *s.borrow_mut() = Some(d.clone()));
       d
     }
   };
-  std::fs::create_dir_all(&store_dir).map_err(|e| format!("cannot create the rule store: {e}"))?;
   let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&store_dir.to_string_lossy()), true);
   let store = unsafe { WKContentRuleListStore::storeWithURL(Some(&url), mtm) }.ok_or("cannot open the content rule store")?;
   let result: Rc<RefCell<Option<Result<Retained<WKContentRuleList>, String>>>> = Rc::new(RefCell::new(None));

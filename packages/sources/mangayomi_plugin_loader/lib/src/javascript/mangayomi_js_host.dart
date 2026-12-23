@@ -9,6 +9,7 @@ import 'package:mangayomi_plugin_loader/src/host/dom_document.dart';
 import 'package:mangayomi_plugin_loader/src/host/js_unpacker.dart';
 import 'package:mangayomi_plugin_loader/src/host/preferences_store.dart';
 import 'package:mangayomi_plugin_loader/src/host/text_helpers.dart';
+import 'package:mangayomi_plugin_loader/src/host/webview_bridge.dart';
 import 'package:mangayomi_plugin_loader/src/javascript/js_assets.g.dart';
 import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_filter.dart';
@@ -235,7 +236,7 @@ final class MangayomiJsHost {
       final String url = _strArg(args, 0);
       final Map<String, String> headers = _stringMap(_arg(args, 1));
       final List<String> scripts = _stringList(_arg(args, 2));
-      final int timeoutSeconds = (_arg(args, 3) as num?)?.toInt() ?? 30;
+      final int timeoutSeconds = clampWebViewTimeoutSeconds(_arg(args, 3));
       return callbacks.webview(url, headers, scripts, timeoutSeconds);
     });
 
@@ -319,11 +320,8 @@ final class MangayomiJsHost {
       );
       return c.fromDart(status.index);
     });
-    _sync('__myHost.regExp', (JsContext c, List<JsValue> args) {
-      final int type = args.length > 3 ? ((c.toDart(args[3]) as num?)?.toInt() ?? 0) : 0;
-      final int group = args.length > 4 ? ((c.toDart(args[4]) as num?)?.toInt() ?? 0) : 0;
-      return c.string(MangayomiTextHelpers.regExp(_jsStr(args, 0), _jsStr(args, 1), _jsStr(args, 2), type, group));
-    });
+    // `regExp` is implemented natively in QuickJS (`prelude.js`) so libregexp
+    // honours the operation deadline; do not expose host-side Dart RegExp here.
     _sync('__myHost.sortMapList', (JsContext c, List<JsValue> args) {
       final Object? raw = args.isNotEmpty ? c.toDart(args[0]) : const <Object?>[];
       final int type = args.length > 2 ? ((c.toDart(args[2]) as num?)?.toInt() ?? 0) : 0;

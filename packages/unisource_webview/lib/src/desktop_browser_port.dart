@@ -17,6 +17,7 @@ final class DesktopWebViewConfig {
     required this.dataRoot,
     required this.startupTimeout,
     required this.shutdownGrace,
+    this.expectedSha256,
     this.allowVisibleWindows = true,
     this.offline = false,
     this.testHooks = false,
@@ -28,6 +29,10 @@ final class DesktopWebViewConfig {
 
   /// The verified helper binary (see `RuntimeArtifactManifest`).
   final File helperExecutable;
+
+  /// Optional lowercase hex SHA-256 digest re-verified immediately before
+  /// every `HelperProcess.start`.
+  final String? expectedSha256;
 
   /// Parent of the helper's per-process data directories; stale ones are
   /// wiped when a helper starts (KTD20).
@@ -121,6 +126,7 @@ class DesktopBrowserPort implements BrowserPort, DesktopBrowserPortHost {
       executable: config.helperExecutable.path,
       arguments: helperArguments,
       startupTimeout: config.startupTimeout,
+      expectedSha256: config.expectedSha256,
       launcher: config.launcher,
       onLog: config.onLog,
     );

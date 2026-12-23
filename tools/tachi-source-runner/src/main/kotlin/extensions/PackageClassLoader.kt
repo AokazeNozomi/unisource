@@ -23,7 +23,11 @@ class PackageClassLoader(
     stagedJar: File,
     parent: ClassLoader,
     override val environment: PackageEnvironment,
-) : URLClassLoader("tachi-pkg:${environment.packageId}", arrayOf(stagedJar.toURI().toURL()), parent), PackageOwned {
+) : URLClassLoader(
+    "tachi-pkg:${environment.packageId}",
+    arrayOf(stagedJar.toURI().toURL()),
+    wrapParent(parent),
+), PackageOwned {
 
     private val jar = JarFile(stagedJar, false)
 
@@ -38,6 +42,7 @@ class PackageClassLoader(
     private val domain = ProtectionDomain(CodeSource(stagedJar.toURI().toURL(), null as Array<CodeSigner>?), null, null, null)
 
     override fun findClass(name: String): Class<*> {
+        if (HostOwnership.isBlocked(name)) throw ClassNotFoundException(name)
         val entry = jar.getJarEntry(name.replace('.', '/') + ".class") ?: throw ClassNotFoundException(name)
         val bytes = jar.getInputStream(entry).use { it.readBytes() }
         val pkg = name.substringBeforeLast('.', "")
@@ -57,6 +62,7 @@ class PackageClassLoader(
     }
 
     override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        if (HostOwnership.isBlocked(name)) throw ClassNotFoundException(name)
         synchronized(getClassLoadingLock(name)) {
             val loaded = findLoadedClass(name) ?: if (isHostOwned(name)) {
                 parent.loadClass(name)
@@ -73,11 +79,13 @@ class PackageClassLoader(
     }
 
     override fun getResource(name: String): URL? {
+        if (HostOwnership.isBlockedResource(name)) return null
         if (isHostOwnedResource(name)) return parent.getResource(name)
         return findResource(name) ?: parent.getResource(name)
     }
 
     override fun getResources(name: String): Enumeration<URL> {
+        if (HostOwnership.isBlockedResource(name)) return Collections.emptyEnumeration()
         val own = Collections.list(findResources(name))
         val inherited = Collections.list(parent.getResources(name))
         return Collections.enumeration(if (isHostOwnedResource(name)) inherited else own + inherited)
@@ -91,6 +99,9 @@ class PackageClassLoader(
         val HOST_PREFIXES: List<String> get() = HostOwnership.HOST_PREFIXES
 
         fun isHostOwned(className: String): Boolean = HostOwnership.isHostOwned(className)
+
+        private fun wrapParent(parent: ClassLoader): ClassLoader =
+            if (parent is HostApiClassLoader) parent else HostApiClassLoader(parent, ClassLoader.getPlatformClassLoader())
 
         private fun isHostOwnedResource(resource: String): Boolean {
             if (!resource.endsWith(".class")) return false

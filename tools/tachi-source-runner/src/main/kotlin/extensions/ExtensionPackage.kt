@@ -6,6 +6,9 @@ import unisource.tachi.host.PackageEnvironment
 import unisource.tachi.host.PackageScope
 import java.io.Closeable
 import java.lang.reflect.InvocationTargetException
+import java.net.URL
+import java.util.Collections
+import java.util.Enumeration
 
 /**
  * One package loaded into its own class loader, with the sources its factory
@@ -109,15 +112,98 @@ object ExtensionFactories {
  * `eu.kanade.tachiyomi.a.*`) and their bundled helpers (`keiyoushi.*`) are not listed.
  */
 object HostOwnership {
+    /**
+     * Host-internal packages that extension class loaders must never resolve
+     * from the parent or define from extension bytecode.
+     */
+    val BLOCKED_PREFIXES = listOf(
+        "unisource.tachi.",
+        "com.aokazenozomi.unisource.",
+    )
+
     val HOST_PREFIXES = listOf(
         "java.", "javax.", "jdk.", "sun.", "com.sun.", "org.w3c.", "org.xml.",
         "kotlin.", "kotlinx.", "okhttp3.", "okio.", "mockwebserver3.", "org.jsoup.", "org.jspecify.", "rx.",
         "uy.kohesive.", "dev.mihon.", "android.", "androidx.", "org.brotli.", "com.squareup.",
-        "app.cash.quickjs.", "tachiyomi.core.", "mihon.core.", "unisource.tachi.",
+        "app.cash.quickjs.", "tachiyomi.core.", "mihon.core.",
         "eu.kanade.tachiyomi.source.", "eu.kanade.tachiyomi.network.", "eu.kanade.tachiyomi.util.",
     )
-    private val HOST_CLASSES = setOf("eu.kanade.tachiyomi.AppInfo")
+    private val HOST_CLASSES = setOf(
+        "eu.kanade.tachiyomi.AppInfo",
+        // Public return type of android.webkit.WebView.hostBackend(); pure interface with no static state.
+        "unisource.tachi.shim.WebViewBackend",
+    )
+
+    fun isHostInternal(className: String): Boolean =
+        className !in HOST_CLASSES && BLOCKED_PREFIXES.any { className.startsWith(it) }
+
+    fun isBlocked(className: String): Boolean =
+        isHostInternal(className) || className.startsWith("dev.mihon.injekt.")
 
     fun isHostOwned(className: String): Boolean =
-        className in HOST_CLASSES || HOST_PREFIXES.any { className.startsWith(it) }
+        !isBlocked(className) && (className in HOST_CLASSES || HOST_PREFIXES.any { className.startsWith(it) })
+
+    fun isBlockedResource(resource: String): Boolean =
+        isBlocked(resourceToClassName(resource))
+
+    fun isHostOwnedResource(resource: String): Boolean =
+        isHostOwned(resourceToClassName(resource))
+
+    private fun resourceToClassName(resource: String): String {
+        val normalized = resource.removePrefix("/")
+        val trimmed = if (normalized.endsWith(".class")) normalized.removeSuffix(".class") else normalized
+        return trimmed.replace('/', '.')
+    }
+}
+
+/**
+ * API-only parent [ClassLoader] interposed between every extension class loader
+ * and the host class loader so extension code cannot escape class-loader
+ * blocking via `getClassLoader().getParent()`.
+ *
+ * Only host-owned API classes and resources delegate to [hostLoader];
+ * host-internal / blocked classes and resources are explicitly rejected, and
+ * [getParent] exposes only the platform/boot class loader.
+ */
+class HostApiClassLoader @JvmOverloads constructor(
+    private val hostLoader: ClassLoader,
+    baseParent: ClassLoader? = defaultBaseParent(),
+    private val onClassLoaded: ((String) -> Unit)? = null,
+) : ClassLoader(baseParent) {
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        if (HostOwnership.isBlocked(name)) throw ClassNotFoundException(name)
+        if (HostOwnership.isHostOwned(name)) {
+            onClassLoaded?.invoke(name)
+            val loaded = hostLoader.loadClass(name)
+            if (resolve) resolveClass(loaded)
+            return loaded
+        }
+        // Only platform/boot classes are reachable through super; never hostLoader.
+        val loaded = super.loadClass(name, resolve)
+        onClassLoaded?.invoke(name)
+        return loaded
+    }
+
+    override fun getResource(name: String): URL? {
+        if (HostOwnership.isBlockedResource(name)) return null
+        if (HostOwnership.isHostOwnedResource(name)) return hostLoader.getResource(name)
+        return super.getResource(name)
+    }
+
+    override fun getResources(name: String): Enumeration<URL> {
+        if (HostOwnership.isBlockedResource(name)) return Collections.emptyEnumeration()
+        if (HostOwnership.isHostOwnedResource(name)) return hostLoader.getResources(name)
+        return super.getResources(name)
+    }
+
+    companion object {
+        private val PLATFORM_OR_BOOT: ClassLoader? = try {
+            ClassLoader::class.java.getMethod("getPlatformClassLoader").invoke(null) as? ClassLoader
+        } catch (_: Throwable) {
+            Any::class.java.classLoader
+        }
+
+        fun defaultBaseParent(): ClassLoader? = PLATFORM_OR_BOOT
+    }
 }

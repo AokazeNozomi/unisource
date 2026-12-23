@@ -5,7 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:paperback_plugin_loader/src/runtime/bounded_body.dart';
 import 'package:paperback_plugin_loader/src/runtime/promise_bridge.dart';
-import 'package:unisource_runner/unisource_runner.dart' show ReplayMissException, hostRequestTimeout;
+import 'package:unisource_runner/unisource_runner.dart' show CancellationToken, ReplayMissException, hostRequestTimeout;
 
 /// One HTTP exchange for the Paperback host (`__pbHost.fetch`).
 ///
@@ -27,7 +27,8 @@ final class PaperbackHttp {
 
   final http.Client client;
 
-  /// Timeout when a request names none (0.9 requests never do).
+  /// Timeout when a request names none (0.9 requests never do), and the upper
+  /// bound for any source-supplied `timeoutMs`.
   final Duration defaultTimeout;
 
   /// Requests that had no committed capture in replay mode. A source may
@@ -35,12 +36,35 @@ final class PaperbackHttp {
   /// and fails the operation rather than let a miss look like source data.
   final List<String> captureMisses = <String>[];
 
+  /// Clamps a source-supplied `timeoutMs` into `(0, defaultTimeout]`, falling
+  /// back to [defaultTimeout] for missing, non-finite, or non-positive values.
+  Duration resolveTimeout(Object? rawTimeoutMs) {
+    if (rawTimeoutMs is! num || !rawTimeoutMs.isFinite || rawTimeoutMs <= 0) {
+      return defaultTimeout;
+    }
+    final int maxMs = defaultTimeout.inMilliseconds;
+    if (maxMs <= 0) return defaultTimeout;
+    if (rawTimeoutMs >= maxMs) return defaultTimeout;
+    final int ms = rawTimeoutMs.round();
+    return Duration(milliseconds: ms < 1 ? 1 : (ms > maxMs ? maxMs : ms));
+  }
+
   /// Sends one request. The response body is bounded by [maxBodyBytes]
   /// (the source's JS memory limit, see [readBoundedBody]); a larger body
   /// rejects with a `[resource-limit]` [HostCallError].
-  Future<Map<String, Object?>> exchange(Map<String, Object?> wire, {required int maxBodyBytes}) async {
+  Future<Map<String, Object?>> exchange(
+    Map<String, Object?> wire, {
+    required int maxBodyBytes,
+    CancellationToken? cancel,
+  }) async {
     final Object? url = wire['url'];
     if (url is! String) throw const HostCallError('fetch: url must be a string');
+    if (cancel != null && cancel.isCancelled) {
+      throw HostCallError(
+        '[cancelled] ${cancel.reason ?? 'Request cancelled'}',
+        details: <String, Object?>{'url': url},
+      );
+    }
     final String method = (wire['method'] as String? ?? 'GET').toUpperCase();
     final Uri uri;
     try {
@@ -83,15 +107,41 @@ final class PaperbackHttp {
       }
       request.headers['Cookie'] = existing == null || existing.isEmpty ? pairs : '${existing.trimRight()} $pairs';
     }
-    final Object? timeoutMs = wire['timeoutMs'];
-    final Duration timeout = timeoutMs is num && timeoutMs > 0
-        ? Duration(milliseconds: timeoutMs.round())
-        : defaultTimeout;
+    final Duration timeout = resolveTimeout(wire['timeoutMs']);
     final http.StreamedResponse streamed;
     final Uint8List body;
     try {
-      streamed = await client.send(request).timeout(timeout);
-      body = await readBoundedBody(streamed, maxBodyBytes, url: url, timeout: timeout);
+      final elapsed = Stopwatch()..start();
+      final Future<http.StreamedResponse> sendFuture = client.send(request).timeout(timeout);
+      if (cancel == null) {
+        streamed = await sendFuture;
+      } else {
+        final http.StreamedResponse? res = await Future.any<http.StreamedResponse?>(<Future<http.StreamedResponse?>>[
+          sendFuture,
+          cancel.whenCancelled.then((_) => null),
+        ]);
+        if (cancel.isCancelled || res == null) {
+          unawaited(
+            sendFuture.then(
+              (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
+              onError: (Object _, StackTrace _) {},
+            ),
+          );
+          throw HostCallError(
+            '[cancelled] ${cancel.reason ?? 'Request cancelled'}',
+            details: <String, Object?>{'url': url},
+          );
+        }
+        streamed = res;
+      }
+      final Duration remaining = timeout - elapsed.elapsed;
+      body = await readBoundedBody(
+        streamed,
+        maxBodyBytes,
+        url: url,
+        timeout: remaining <= Duration.zero ? Duration.zero : remaining,
+        cancel: cancel,
+      );
     } on ReplayMissException catch (e) {
       captureMisses.add(e.requestKey);
       throw HostCallError(

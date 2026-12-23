@@ -68,6 +68,7 @@ class TachiWorkerConnection(context: Context, private val listener: TachiWorkerL
 
     @Volatile private var remote: ISourceRuntime? = null
     @Volatile private var pendingRemote: ISourceRuntime? = null
+    @Volatile private var sessionToken: String? = null
     @Volatile private var exitCode = KILLED
     @Volatile private var argsJson: String = "[]"
     @Volatile private var sdkInt: Int = 0
@@ -177,9 +178,10 @@ class TachiWorkerConnection(context: Context, private val listener: TachiWorkerL
     /** Sends one serialized Protobuf frame one-way. Returns false when the worker is not running. */
     fun send(frame: ByteArray): Boolean {
         val target = remote ?: return false
+        val token = sessionToken ?: return false
         if (exited.get()) return false
         return try {
-            FramePayload.fromBytes(frame).use { target.sendFrame(it) }
+            FramePayload.fromBytes(frame).use { target.sendFrame(token, it) }
             true
         } catch (_: RemoteException) {
             false
@@ -228,9 +230,11 @@ class TachiWorkerConnection(context: Context, private val listener: TachiWorkerL
             pid = info[0]
             sdkInt = info[1]
             pendingRemote = proxy
-            proxy.openWorker(argsJson, relay)
+            sessionToken = proxy.openWorker(argsJson, relay)
         } catch (e: RemoteException) {
             fail("worker start failed: ${e.message}")
+        } catch (e: SecurityException) {
+            fail("worker start rejected: ${e.message}")
         }
     }
 
@@ -258,6 +262,7 @@ class TachiWorkerConnection(context: Context, private val listener: TachiWorkerL
     private fun reportExit(code: Int) {
         if (exited.compareAndSet(false, true)) {
             remote = null
+            sessionToken = null
             listener.onExit(code)
             relay.target = null
         }

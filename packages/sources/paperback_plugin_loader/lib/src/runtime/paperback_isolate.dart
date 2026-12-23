@@ -51,6 +51,13 @@ final class PaperbackIsolateHost {
 
   static const Duration _closeGraceTimeout = Duration(milliseconds: 500);
 
+  /// Default maximum number of browser/Cloudflare calls permitted per operation.
+  static const int defaultMaxBrowserCallsPerOperation = 4;
+
+  /// Default cumulative deadline-pause budget per operation when no explicit
+  /// pause budget is configured.
+  static const Duration defaultMaxPauseBudget = Duration(minutes: 2);
+
   bool get isClosed => _closed;
 
   /// Pauses the running operation's QuickJS deadline (e.g. during visible
@@ -70,8 +77,11 @@ final class PaperbackIsolateHost {
     required PaperbackHttp http,
     PaperbackHostBrowser? browser,
     String userAgent = paperbackDefaultUserAgent,
+    Duration? maxPauseBudget,
+    int maxBrowserCallsPerOperation = defaultMaxBrowserCallsPerOperation,
     void Function(String line)? onLog,
   }) async {
+    final Duration effectiveMaxPause = maxPauseBudget ?? defaultMaxPauseBudget;
     final fromWorker = ReceivePort();
     final onExit = ReceivePort();
     final ready = Completer<SendPort>();
@@ -89,6 +99,8 @@ final class PaperbackIsolateHost {
           limits.jobSlice.inMicroseconds,
           browser != null,
           userAgent,
+          maxBrowserCallsPerOperation,
+          effectiveMaxPause.inMicroseconds,
         ],
         onExit: onExit.sendPort,
         errorsAreFatal: false,
@@ -271,6 +283,7 @@ final class PaperbackIsolateHost {
     if (_closed) return;
     _closed = true;
     _interruptToken?.request();
+    _interruptToken?.release();
     _interruptToken = null;
     for (final CancellationSource c in _opCancels.values.toList()) {
       c.cancel('Paperback package closed');
@@ -327,8 +340,12 @@ final class PaperbackIsolateHost {
     final kind = msg['t'] as String?;
     switch (kind) {
       case 'token':
-        final addr = msg['address']! as int;
-        _interruptToken = addr == 0 ? null : JsInterruptToken.fromAddress(addr);
+        _interruptToken?.release();
+        _interruptToken = null;
+        if (!_closed) {
+          final addr = msg['address']! as int;
+          _interruptToken = addr == 0 ? null : JsInterruptToken.fromAddress(addr);
+        }
       case 'opStart':
         _runningOpId = msg['id']! as int;
       case 'opEnd':
@@ -365,6 +382,7 @@ final class PaperbackIsolateHost {
           result = await _http.exchange(
             Map<String, Object?>.from(msg['wire']! as Map<Object?, Object?>),
             maxBodyBytes: msg['maxBodyBytes']! as int,
+            cancel: cancel,
           );
           if (_http.captureMisses.length > missesBefore) {
             throw PaperbackBrowserException(
@@ -411,6 +429,7 @@ final class PaperbackIsolateHost {
   }
 
   void _onWorkerExit() {
+    _interruptToken?.release();
     _interruptToken = null;
     if (_closed) return;
     _closed = true;
@@ -437,6 +456,8 @@ void _workerMain(List<Object?> init) {
   );
   final hasBrowser = init[5]! as bool;
   final userAgent = init[6]! as String;
+  final maxBrowserCallsPerOperation = init[7]! as int;
+  final maxPauseBudget = Duration(microseconds: init[8]! as int);
 
   final inbox = ReceivePort();
   toHost.send(inbox.sendPort);
@@ -446,23 +467,37 @@ void _workerMain(List<Object?> init) {
   final queuedOps = <int>{};
   var nextHostCall = 1;
   var currentOpId = 0;
+  var opBrowserCalls = 0;
   var closing = false;
 
   SourceJsRuntime? runtime;
   PaperbackSourceHost? host;
   var chain = Future<void>.value();
+  final pauser = _BoundedDeadlinePauser(
+    maxPauseBudget: maxPauseBudget,
+    onPause: () => runtime?.pauseDeadline(),
+    onResume: () => runtime?.resumeDeadline(),
+  );
 
   Future<Map<String, Object?>> callHost(String kind, Map<String, Object?> args, {bool pauseDeadline = false}) async {
     if (closing) throw const HostCallError('[cancelled] Paperback package closed');
+    if (pauseDeadline) {
+      opBrowserCalls++;
+      if (opBrowserCalls > maxBrowserCallsPerOperation) {
+        throw HostCallError(
+          '[resource-limit] Exceeded maximum browser calls per operation ($maxBrowserCallsPerOperation)',
+        );
+      }
+    }
     final int callId = nextHostCall++;
     final completer = Completer<Map<String, Object?>>();
     hostReplies[callId] = completer;
-    if (pauseDeadline) runtime?.pauseDeadline();
+    if (pauseDeadline) pauser.acquire();
     toHost.send(<String, Object?>{'t': 'host', 'callId': callId, 'opId': currentOpId, 'kind': kind, ...args});
     try {
       return await completer.future;
     } finally {
-      if (pauseDeadline) runtime?.resumeDeadline();
+      if (pauseDeadline) pauser.release();
     }
   }
 
@@ -481,6 +516,8 @@ void _workerMain(List<Object?> init) {
       return;
     }
     currentOpId = id;
+    opBrowserCalls = 0;
+    pauser.reset();
     toHost.send(<String, Object?>{'t': 'opStart', 'id': id});
     try {
       final Map<String, Object?> ok = await body(cancel.token);
@@ -490,6 +527,7 @@ void _workerMain(List<Object?> init) {
     } on Object catch (e) {
       if (!closing) toHost.send(<String, Object?>{'t': 'reply', 'id': id, 'failure': SourceErrorFailure('$e')});
     } finally {
+      pauser.reset();
       cancels.remove(id);
       if (currentOpId == id) currentOpId = 0;
       if (!closing) toHost.send(<String, Object?>{'t': 'opEnd', 'id': id});
@@ -502,6 +540,7 @@ void _workerMain(List<Object?> init) {
     if (op == 'close') {
       if (closing) return;
       closing = true;
+      pauser.reset();
       for (final CancellationSource c in cancels.values) {
         c.cancel('Paperback package closed');
       }
@@ -512,8 +551,10 @@ void _workerMain(List<Object?> init) {
       }
       hostReplies.clear();
       runtime?.requestInterrupt();
+      host?.dispose();
       unawaited(
         chain.catchError((Object _) {}).whenComplete(() {
+          host?.dispose();
           runtime?.dispose();
           runtime = null;
           host = null;
@@ -523,11 +564,11 @@ void _workerMain(List<Object?> init) {
       return;
     }
     if (op == 'pauseDeadline') {
-      runtime?.pauseDeadline();
+      pauser.acquire();
       return;
     }
     if (op == 'resumeDeadline') {
-      runtime?.resumeDeadline();
+      pauser.release();
       return;
     }
     if (op == 'hostReply') {
@@ -708,3 +749,76 @@ List<FilterValue> _decodeFilters(Object? raw) => <FilterValue>[
   for (final Object? item in raw as List<Object?>? ?? const <Object?>[])
     if (item is Map<Object?, Object?>) FilterValue.fromJson(Map<String, Object?>.from(item)),
 ];
+
+/// Bounds cumulative `pauseDeadline` duration per operation so repeated browser
+/// or Cloudflare calls cannot freeze the operation deadline indefinitely.
+final class _BoundedDeadlinePauser {
+  _BoundedDeadlinePauser({
+    required this.maxPauseBudget,
+    required this.onPause,
+    required this.onResume,
+  });
+
+  final Duration maxPauseBudget;
+  final void Function() onPause;
+  final void Function() onResume;
+
+  final Stopwatch _watch = Stopwatch();
+  Timer? _budgetTimer;
+  Duration _used = Duration.zero;
+  int _activeDepth = 0;
+  bool _currentlyPaused = false;
+
+  void reset() {
+    _cancelTimer();
+    if (_currentlyPaused) {
+      _currentlyPaused = false;
+      onResume();
+    }
+    _watch
+      ..stop()
+      ..reset();
+    _used = Duration.zero;
+    _activeDepth = 0;
+  }
+
+  void acquire() {
+    _activeDepth++;
+    if (_activeDepth > 1 || _currentlyPaused) return;
+    final Duration remaining = maxPauseBudget - _used;
+    if (remaining <= Duration.zero) return;
+    _currentlyPaused = true;
+    _watch
+      ..reset()
+      ..start();
+    onPause();
+    _budgetTimer = Timer(remaining, _expireBudget);
+  }
+
+  void release() {
+    if (_activeDepth == 0) return;
+    _activeDepth--;
+    if (_activeDepth > 0 || !_currentlyPaused) return;
+    _cancelTimer();
+    _watch.stop();
+    _used += _watch.elapsed;
+    _watch.reset();
+    _currentlyPaused = false;
+    onResume();
+  }
+
+  void _expireBudget() {
+    _budgetTimer = null;
+    if (!_currentlyPaused) return;
+    _watch.stop();
+    _used = maxPauseBudget;
+    _watch.reset();
+    _currentlyPaused = false;
+    onResume();
+  }
+
+  void _cancelTimer() {
+    _budgetTimer?.cancel();
+    _budgetTimer = null;
+  }
+}

@@ -44,6 +44,75 @@ void main() {
       const line = 'Loaded 3 sources from eu.kanade.tachiyomi.extension.en.example in 412 ms';
       check(redactor.redact(line)).equals(line);
     });
+
+    test('strips JSON array-valued credential headers while preserving non-sensitive keys', () {
+      for (final (String input, List<String> leaked, List<String> kept) in <(String, List<String>, List<String>)>[
+        (
+          '{"set-cookie": ["session=SECRET"]}',
+          <String>['session=SECRET', 'SECRET'],
+          <String>['"set-cookie": ["$redactedPlaceholder"]'],
+        ),
+        (
+          '{"Set-Cookie": ["session=SECRET", "token=ABC"], "content-type": "application/json"}',
+          <String>['session=SECRET', 'token=ABC'],
+          <String>['"content-type": "application/json"', '["$redactedPlaceholder"]'],
+        ),
+        (
+          '{"cookie": ["a=1", "b=2"], "accept": "*/*"}',
+          <String>['a=1', 'b=2'],
+          <String>['"accept": "*/*"'],
+        ),
+        (
+          r'{"authorization": ["Bearer \"tok]en\"", "Basic abc\\"], "x-request-id": "req-42"}',
+          <String>['Bearer', 'tok]en', 'abc'],
+          <String>['"x-request-id": "req-42"'],
+        ),
+        (
+          '{\n  "proxy-authorization": [\n    "Basic secret1",\n    "Bearer secret2"\n  ],\n  "host": "example.org"\n}',
+          <String>['secret1', 'secret2'],
+          <String>['"host": "example.org"'],
+        ),
+        (
+          '{"accept": "*/*", "set-cookie": ["sid=S1"], "authorization": "Bearer T1", "cookie": ["c=C1"], "ok": true}',
+          <String>['S1', 'T1', 'C1'],
+          <String>['"accept": "*/*"', '"ok": true'],
+        ),
+        (
+          '{"set-cookie": ["session=TRUNCATED_SECRET',
+          <String>['TRUNCATED_SECRET'],
+          <String>['["$redactedPlaceholder"]'],
+        ),
+      ]) {
+        final String out = redactor.redact(input);
+        for (final secret in leaked) {
+          check(because: '$input -> $out must not leak $secret', out).not((Subject<String> s) => s.contains(secret));
+        }
+        for (final fragment in kept) {
+          check(because: '$input -> $out must keep $fragment', out).contains(fragment);
+        }
+      }
+      check(redactor.redact('{"set-cookie": [], "accept": "*/*"}')).equals('{"set-cookie": [], "accept": "*/*"}');
+    });
+
+    test('strips quoted raw credential headers while preserving surrounding framing', () {
+      final plain = Redactor();
+      check(plain.redact('{"error": "Authorization: Bearer SECRET"}'))
+          .equals('{"error": "Authorization: $redactedPlaceholder"}');
+      check(plain.redact('headers=["Cookie: sid=SECRET", "ok"]'))
+          .equals('headers=["Cookie: $redactedPlaceholder", "ok"]');
+      check(plain.redact('headers=["Cookie: sid=SECRET1", "Authorization: Bearer SECRET2", "ok"]'))
+          .equals('headers=["Cookie: $redactedPlaceholder", "Authorization: $redactedPlaceholder", "ok"]');
+      check(plain.redact('msg="Set-Cookie: a=SECRET"')).equals('msg="Set-Cookie: $redactedPlaceholder"');
+      check(plain.redact('"cookie=SECRET"')).equals('"cookie=$redactedPlaceholder"');
+      check(plain.redact(r'{"error": "Authorization: Bearer \"SECRET\" tail", "ok": true}'))
+          .equals('{"error": "Authorization: $redactedPlaceholder", "ok": true}');
+      check(plain.redact('{"error": "Authorization: Bearer SECRET'))
+          .equals('{"error": "Authorization: $redactedPlaceholder');
+      check(plain.redact('{"Cookie": "$redactedPlaceholder", "Accept": "*/*"}'))
+          .equals('{"Cookie": "$redactedPlaceholder", "Accept": "*/*"}');
+      check(plain.redact('{"Cookie": "sid=S1", "error": "Authorization: Bearer S2"}'))
+          .equals('{"Cookie": "$redactedPlaceholder", "error": "Authorization: $redactedPlaceholder"}');
+    });
   });
 
   group('RedactingLineSink', () {

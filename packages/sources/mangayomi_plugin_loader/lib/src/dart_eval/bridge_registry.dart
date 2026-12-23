@@ -12,6 +12,7 @@ import 'package:mangayomi_plugin_loader/src/host/extractors/extractor_registry.d
 import 'package:mangayomi_plugin_loader/src/host/js_unpacker.dart';
 import 'package:mangayomi_plugin_loader/src/host/preferences_store.dart';
 import 'package:mangayomi_plugin_loader/src/host/text_helpers.dart';
+import 'package:mangayomi_plugin_loader/src/host/webview_bridge.dart';
 
 /// Host callbacks injected into a sandboxed `d4rt` Mangayomi interpreter.
 final class MangayomiDartBridgeCallbacks {
@@ -218,8 +219,8 @@ abstract final class MangayomiDartBridgeRegistry {
     fn(
       'evaluateJavascriptViaWebview',
       (InterpreterVisitor _, List<Object?> pos, Map<String, Object?> named, List<RuntimeType>? _) {
-        final int timeoutSeconds =
-            (unwrapBridged(named['time']) as num?)?.toInt() ?? (pos.length > 3 ? intArg(pos, 3, fallback: 30) : 30);
+        final Object? rawTime = named.containsKey('time') ? unwrapBridged(named['time']) : argAt(pos, 3);
+        final int timeoutSeconds = clampWebViewTimeoutSeconds(rawTime);
         return callbacks.webview(
           strArg(pos, 0),
           stringMapFrom(argAt(pos, 1)),

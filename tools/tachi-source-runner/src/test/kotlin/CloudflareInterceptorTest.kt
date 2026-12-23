@@ -56,12 +56,16 @@ class CloudflareInterceptorTest {
 
     @AfterEach
     fun stop() {
-        CloudflareInterceptor.challengeSolver = null
         server.close()
     }
 
-    private fun get(env: unisource.tachi.host.PackageEnvironment) =
-        env.network.client.newCall(Request.Builder().url(server.url("/page")).header("User-Agent", "Extension/1.0").build())
+    private fun client(env: unisource.tachi.host.PackageEnvironment, solver: CloudflareChallengeSolver?) =
+        env.newBaseClientBuilder()
+            .addInterceptor(CloudflareInterceptor(env, solver))
+            .build()
+
+    private fun get(env: unisource.tachi.host.PackageEnvironment, solver: CloudflareChallengeSolver? = null) =
+        client(env, solver).newCall(Request.Builder().url(server.url("/page")).header("User-Agent", "Extension/1.0").build())
 
     /** A solver that "solves" by putting the clearance into the jar, as the real one does via getCookies. */
     private fun solving(count: AtomicInteger, delayMs: Long = 0) = CloudflareChallengeSolver { challenge ->
@@ -75,18 +79,19 @@ class CloudflareInterceptorTest {
     @Test
     fun `without a solver a challenge fails as interaction-required`() {
         val env = TestSupport.environment("fixture.cf1")
-        val e = assertThrows<InteractionRequiredException> { get(env).execute() }
+        val e = assertThrows<InteractionRequiredException> { get(env, null).execute() }
         assertEquals("host.browser.show", e.operation)
     }
 
     @Test
     fun `a solved challenge retries with the clearance and the pinned browser user agent`() {
         val solves = AtomicInteger()
-        CloudflareInterceptor.challengeSolver = solving(solves)
         val env = TestSupport.environment("fixture.cf2")
-        get(env).execute().use { assertEquals("passed", it.body.string()) }
+        val http = client(env, solving(solves))
+        val req = Request.Builder().url(server.url("/page")).header("User-Agent", "Extension/1.0").build()
+        http.newCall(req).execute().use { assertEquals("passed", it.body.string()) }
         // Later requests carry the pinned user agent without solving again.
-        get(env).execute().use { assertEquals(200, it.code) }
+        http.newCall(req).execute().use { assertEquals(200, it.code) }
         assertEquals(1, solves.get())
         assertEquals(2, passing.get())
     }
@@ -94,11 +99,19 @@ class CloudflareInterceptorTest {
     @Test
     fun `concurrent challenged requests share one solve`() {
         val solves = AtomicInteger()
-        CloudflareInterceptor.challengeSolver = solving(solves, delayMs = 300)
         val env = TestSupport.environment("fixture.cf3")
+        val http = client(env, solving(solves, delayMs = 300))
         val pool = Executors.newFixedThreadPool(3)
         try {
-            val codes = pool.invokeAll(List(3) { Callable { get(env).execute().use { it.code } } }).map { it.get() }
+            val codes = pool.invokeAll(
+                List(3) {
+                    Callable {
+                        http.newCall(Request.Builder().url(server.url("/page")).header("User-Agent", "Extension/1.0").build())
+                            .execute()
+                            .use { it.code }
+                    }
+                },
+            ).map { it.get() }
             assertEquals(listOf(200, 200, 200), codes)
         } finally {
             pool.shutdownNow()
@@ -110,26 +123,29 @@ class CloudflareInterceptorTest {
     fun `a solve longer than the call timeout does not time the call out`() {
         // The interaction bound (minutes) is far longer than a client's callTimeout; the user's time in the
         // browser must not count against the HTTP call.
-        CloudflareInterceptor.challengeSolver = solving(AtomicInteger(), delayMs = 900)
         val env = TestSupport.environment("fixture.cf6")
-        val client = env.network.client.newBuilder().callTimeout(java.time.Duration.ofMillis(400)).build()
+        val client = client(env, solving(AtomicInteger(), delayMs = 900)).newBuilder()
+            .callTimeout(java.time.Duration.ofMillis(400))
+            .build()
         client.newCall(Request.Builder().url(server.url("/page")).header("User-Agent", "Extension/1.0").build()).execute()
             .use { assertEquals(200, it.code) }
     }
 
     @Test
     fun `a retry that is still challenged is interaction-required`() {
-        CloudflareInterceptor.challengeSolver = CloudflareChallengeSolver { CloudflareSolution("Other/1.0") }
         val env = TestSupport.environment("fixture.cf4")
-        val e = assertThrows<InteractionRequiredException> { get(env).execute() }
+        val e = assertThrows<InteractionRequiredException> {
+            get(env, CloudflareChallengeSolver { CloudflareSolution("Other/1.0") }).execute()
+        }
         assertTrue("still challenges" in e.message!!)
     }
 
     @Test
     fun `a solver failure propagates unchanged`() {
-        CloudflareInterceptor.challengeSolver = CloudflareChallengeSolver { throw InteractionRequiredException("closed", "host.browser.show") }
         val env = TestSupport.environment("fixture.cf5")
-        val e = assertThrows<InteractionRequiredException> { get(env).execute() }
+        val e = assertThrows<InteractionRequiredException> {
+            get(env, CloudflareChallengeSolver { throw InteractionRequiredException("closed", "host.browser.show") }).execute()
+        }
         assertEquals("closed", e.message)
     }
 

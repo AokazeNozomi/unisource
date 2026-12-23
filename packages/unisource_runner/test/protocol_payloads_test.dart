@@ -244,6 +244,15 @@ void main() {
         ),
       ).throws<FormatException>();
     });
+
+    test('artifactFromProto rejects path traversal and non-hex sha256 values', () {
+      for (final bad in <String>['../escape', '/abs/path', r'foo\bar', 'ABCD', 'not-hex!']) {
+        check(
+          because: 'artifactFromProto must reject "$bad"',
+          () => artifactFromProto(pb.ArtifactBinding(sha256: bad, kind: 'jar', version: '1')),
+        ).throws<FormatException>();
+      }
+    });
   });
 
   group('reader RPC payloads', () {

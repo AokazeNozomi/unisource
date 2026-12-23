@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.network.interceptor
 import unisource.tachi.host.HostOperationException
 import unisource.tachi.host.InteractionRequiredException
 import unisource.tachi.host.PackageEnvironment
+import unisource.tachi.host.PackageScope
 import unisource.tachi.shim.HostFailures
 import okhttp3.Interceptor
 import okhttp3.Request
@@ -14,13 +15,14 @@ import java.util.concurrent.ConcurrentHashMap
  * Replacement for Mihon's WebView-solving Cloudflare interceptor. It detects the challenge page instead
  * of returning its HTML as data.
  *
- * - With a [challengeSolver] (interactive runs, installed by the worker's `--interactive-challenges MS`
- *   flag): the solver shows the challenge to the user. The Android service opens its visible challenge
- *   Activity; the desktop worker shows the supervisor's browser window (`host.browser.show`). When it
- *   reports the challenge finished, the request is sent again once, carrying the cookies the browser
- *   acquired (on Android through [unisource.tachi.host.PackageCookieJar.browserCookies]; on desktop the
- *   solver copied them into the package's own jar) and, when the solver reports one, the browser's user
- *   agent, which Cloudflare binds the clearance to: it is pinned for the host so later requests match.
+ * - With a [challengeSolver] (interactive runs, installed write-once by the worker's
+ *   `--interactive-challenges MS` flag): the solver shows the challenge to the user. The Android service
+ *   opens its visible challenge Activity; the desktop worker shows the supervisor's browser window
+ *   (`host.browser.show`). When it reports the challenge finished, the request is sent again once, carrying
+ *   the cookies the browser acquired (on Android through [unisource.tachi.host.PackageCookieJar.browserCookies];
+ *   on desktop the solver copied them into the package's own jar) and, when the solver reports one, the
+ *   browser's user agent, which Cloudflare binds the clearance to: it is pinned for the host so later
+ *   requests match.
  * - Without one (unattended runs), or when the challenge is still there, the call fails as
  *   interaction-required.
  *
@@ -29,7 +31,18 @@ import java.util.concurrent.ConcurrentHashMap
  * paused ([unisource.tachi.host.OperationContext.pauseDeadline]); the desktop supervisor pauses its
  * deadline for the shown window itself.
  */
-class CloudflareInterceptor(private val environment: PackageEnvironment? = null) : Interceptor {
+class CloudflareInterceptor private constructor(
+    private val environment: PackageEnvironment?,
+    private val solverProvider: () -> CloudflareChallengeSolver?,
+) : Interceptor {
+    @JvmOverloads
+    constructor(environment: PackageEnvironment? = null) : this(environment, { challengeSolver })
+
+    internal constructor(
+        environment: PackageEnvironment?,
+        solver: CloudflareChallengeSolver?,
+    ) : this(environment, { solver })
+
     /** The user agent a solved clearance is bound to, by host. */
     private val pinnedUserAgents = ConcurrentHashMap<String, String>()
     private val locks = ConcurrentHashMap<String, Any>()
@@ -46,7 +59,7 @@ class CloudflareInterceptor(private val environment: PackageEnvironment? = null)
         val response = chain.proceed(request)
         if (!isChallenge(response)) return response
         response.close()
-        val solver = challengeSolver ?: throw interactionRequired(host, null)
+        val solver = solverProvider() ?: throw interactionRequired(host, null)
         // The user's time in the browser (bounded by the interaction limit, minutes) must not count against the
         // call's own timeout: stop it while waiting for and running the solve, and start it afresh for the retry.
         val callTimeout = chain.call().timeout() as? AsyncTimeout
@@ -99,9 +112,20 @@ class CloudflareInterceptor(private val environment: PackageEnvironment? = null)
     }
 
     companion object {
-        /** Installed by the worker in interactive runs only (`--interactive-challenges`); `null` everywhere else. */
-        @Volatile
-        var challengeSolver: CloudflareChallengeSolver? = null
+        private val solverSlot = ChallengeSolverSlot()
+
+        /** Installed write-once by the worker at startup (`--interactive-challenges`); `null` in unattended runs. */
+        val challengeSolver: CloudflareChallengeSolver?
+            get() = solverSlot.get()
+
+        /**
+         * Seals the process-wide Cloudflare challenge solver write-once (even when `null` for
+         * unattended runs). Once sealed, neither host nor extension code may replace or clear it.
+         */
+        fun sealChallengeSolver(solver: CloudflareChallengeSolver?) {
+            PackageScope.requireHostCaller("CloudflareInterceptor.sealChallengeSolver", CloudflareInterceptor::class.java)
+            solverSlot.seal(solver)
+        }
 
         internal const val USER_AGENT = "User-Agent"
         private val CHALLENGE_CODES = setOf(403, 429, 503)
@@ -144,4 +168,27 @@ data class CloudflareSolution(val userAgent: String? = null)
  */
 fun interface CloudflareChallengeSolver {
     fun solve(challenge: CloudflareChallenge): CloudflareSolution?
+}
+
+/** Write-once sealed holder for [CloudflareInterceptor.challengeSolver] (seals `null` as well). */
+internal class ChallengeSolverSlot {
+    private val lock = Any()
+
+    @Volatile
+    private var sealed = false
+
+    @Volatile
+    private var solver: CloudflareChallengeSolver? = null
+
+    fun get(): CloudflareChallengeSolver? = solver
+
+    fun seal(value: CloudflareChallengeSolver?) {
+        synchronized(lock) {
+            if (sealed) {
+                throw SecurityException("CloudflareInterceptor.challengeSolver is already sealed")
+            }
+            solver = value
+            sealed = true
+        }
+    }
 }

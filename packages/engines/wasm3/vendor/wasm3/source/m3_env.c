@@ -340,8 +340,16 @@ M3Result  InitMemory  (IM3Runtime io_runtime, IM3Module i_module)
     {
         u32 maxPages = i_module->memoryInfo.maxPages;
         u32 pageSize = i_module->memoryInfo.pageSize;
-        io_runtime->memory.maxPages = maxPages ? maxPages : 65536;
-        io_runtime->memory.pageSize = pageSize ? pageSize : d_m3DefaultMemPageSize;
+        u32 effectivePageSize = pageSize ? pageSize : d_m3DefaultMemPageSize;
+        u32 effectiveMaxPages = maxPages ? maxPages : 65536;
+        if (io_runtime->memoryLimit) {
+            u32 limitPages = io_runtime->memoryLimit / effectivePageSize;
+            if (limitPages < effectiveMaxPages) {
+                effectiveMaxPages = limitPages;
+            }
+        }
+        io_runtime->memory.maxPages = effectiveMaxPages;
+        io_runtime->memory.pageSize = effectivePageSize;
 
         result = ResizeMemory (io_runtime, i_module->memoryInfo.initPages);
     }
@@ -370,20 +378,21 @@ M3Result  ResizeMemory  (IM3Runtime io_runtime, u32 i_numPages)
 
     if (numPagesToAlloc <= memory->maxPages)
     {
-        size_t numPageBytes = numPagesToAlloc * io_runtime->memory.pageSize;
+        size_t numPageBytes = (size_t)numPagesToAlloc * (size_t)io_runtime->memory.pageSize;
 
 #if d_m3MaxLinearMemoryPages > 0
         _throwif("linear memory limitation exceeded", numPagesToAlloc > d_m3MaxLinearMemoryPages);
 #endif
 
-        // Limit the amount of memory that gets actually allocated
-        if (io_runtime->memoryLimit) {
-            numPageBytes = M3_MIN (numPageBytes, io_runtime->memoryLimit);
+        // Enforce runtime memoryLimit strictly so memory.grow / InitMemory fail cleanly
+        // instead of silently clamping mallocated->length below numPages * pageSize.
+        if (io_runtime->memoryLimit && numPageBytes > io_runtime->memoryLimit) {
+            return m3Err_wasmMemoryOverflow;
         }
 
         size_t numBytes = numPageBytes + sizeof (M3MemoryHeader);
 
-        size_t numPreviousBytes = memory->numPages * io_runtime->memory.pageSize;
+        size_t numPreviousBytes = (size_t)memory->numPages * (size_t)io_runtime->memory.pageSize;
         if (numPreviousBytes)
             numPreviousBytes += sizeof (M3MemoryHeader);
 

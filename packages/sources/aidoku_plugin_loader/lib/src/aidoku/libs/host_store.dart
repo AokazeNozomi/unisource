@@ -129,15 +129,33 @@ class HostStore {
 class RateLimitConfig {
   const RateLimitConfig({required this.permits, required this.periodMs});
 
+  static const int minPermits = 1;
+  static const int maxPermits = 10000;
+  static const int maxPeriodMs = 60000;
+
   /// Create from the WASM `set_rate_limit(permits, period, unit)` arguments.
   /// Unit: 0=Seconds, 1=Minutes, 2=Hours.
+  ///
+  /// Clamps [permits] to `[1, 10000]` and the computed window duration to
+  /// `[0, 60000]` ms without integer overflow so untrusted plugins cannot
+  /// trigger negative/zero permit crashes or unbounded stalls.
   factory RateLimitConfig.fromWasm(int permits, int period, int unit) {
-    final int ms = switch (unit) {
-      1 => period * 60 * 1000,
-      2 => period * 60 * 60 * 1000,
-      _ => period * 1000, // 0 (seconds) or unknown
+    final int safePermits = permits < minPermits ? minPermits : (permits > maxPermits ? maxPermits : permits);
+    final int multiplier = switch (unit) {
+      1 => 60 * 1000,
+      2 => 60 * 60 * 1000,
+      _ => 1000, // 0 (seconds) or unknown
     };
-    return RateLimitConfig(permits: permits, periodMs: ms);
+    final int safePeriodMs;
+    if (period <= 0) {
+      safePeriodMs = 0;
+    } else if (period > maxPeriodMs ~/ multiplier) {
+      safePeriodMs = maxPeriodMs;
+    } else {
+      final int computed = period * multiplier;
+      safePeriodMs = computed > maxPeriodMs ? maxPeriodMs : computed;
+    }
+    return RateLimitConfig(permits: safePermits, periodMs: safePeriodMs);
   }
 
   final int permits;
@@ -156,7 +174,7 @@ class RateLimiter {
   Duration waitDuration({int? nowMs}) {
     final int now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     _prune(now);
-    if (_timestamps.length < config.permits) return Duration.zero;
+    if (_timestamps.isEmpty || _timestamps.length < config.permits) return Duration.zero;
     final int oldest = _timestamps.first;
     final int waitMs = oldest + config.periodMs - now;
     return waitMs > 0 ? Duration(milliseconds: waitMs) : Duration.zero;

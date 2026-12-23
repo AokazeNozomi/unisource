@@ -262,16 +262,12 @@ pub unsafe extern "C" fn scraper_prepend(
             match first_child {
                 Some(fc_id) => {
                     for subtree in trees {
-                        if let Some(mut fc_mut) = doc.html_mut().tree.get_mut(fc_id) {
-                            insert_tree_before(&mut fc_mut, &subtree);
-                        }
+                        insert_tree_before(&mut doc.html_mut().tree, fc_id, &subtree);
                     }
                 }
                 None => {
                     for subtree in trees {
-                        if let Some(mut parent_mut) = doc.html_mut().tree.get_mut(entry.node_id) {
-                            append_tree(&mut parent_mut, &subtree);
-                        }
+                        append_tree(&mut doc.html_mut().tree, entry.node_id, &subtree);
                     }
                 }
             }
@@ -346,63 +342,113 @@ fn is_implicit_wrapper(node: &Node) -> bool {
     }
 }
 
-/// Recursively append all children of `src` into `dst`.
-fn append_children_recursive(
-    dst: &mut ego_tree::NodeMut<Node>,
-    src: &ego_tree::NodeRef<Node>,
+/// Maximum DOM nesting depth copied during fragment cloning / mutation.
+/// Keeps deep untrusted HTML fragments from overflowing the native call stack
+/// during mutation or subsequent serialization.
+const MAX_DOM_DEPTH: usize = 512;
+
+fn node_depth(tree: &ego_tree::Tree<Node>, node_id: NodeId) -> usize {
+    tree.get(node_id).map(|n| n.ancestors().count()).unwrap_or(0)
+}
+
+/// Iteratively append all descendants of `src_root` under `dst_root_id`,
+/// stopping once depth reaches `MAX_DOM_DEPTH`.
+fn append_children_iterative(
+    dst_tree: &mut ego_tree::Tree<Node>,
+    dst_root_id: NodeId,
+    src_root: ego_tree::NodeRef<Node>,
+    initial_depth: usize,
 ) {
-    for child in src.children() {
-        let mut child_mut = dst.append(child.value().clone());
-        append_children_recursive(&mut child_mut, &child);
+    let mut stack = vec![(dst_root_id, src_root, initial_depth)];
+    while let Some((parent_id, src_node, depth)) = stack.pop() {
+        if depth >= MAX_DOM_DEPTH {
+            continue;
+        }
+        for child in src_node.children() {
+            let new_child_id = match dst_tree.get_mut(parent_id) {
+                Some(mut parent_mut) => parent_mut.append(child.value().clone()).id(),
+                None => break,
+            };
+            if child.has_children() {
+                stack.push((new_child_id, child, depth + 1));
+            }
+        }
     }
 }
 
-/// Append a cloned tree as a child of `dst`.
-fn append_tree(dst: &mut ego_tree::NodeMut<Node>, src: &ego_tree::Tree<Node>) {
+/// Append a cloned tree as a child of `parent_id`.
+fn append_tree(dst_tree: &mut ego_tree::Tree<Node>, parent_id: NodeId, src: &ego_tree::Tree<Node>) {
+    let parent_depth = node_depth(dst_tree, parent_id);
+    if parent_depth >= MAX_DOM_DEPTH {
+        return;
+    }
     let root = src.root();
-    let mut new_node = dst.append(root.value().clone());
-    append_children_recursive(&mut new_node, &root);
+    let new_id = match dst_tree.get_mut(parent_id) {
+        Some(mut parent_mut) => parent_mut.append(root.value().clone()).id(),
+        None => return,
+    };
+    append_children_iterative(dst_tree, new_id, root, parent_depth + 1);
 }
 
-/// Insert a cloned tree immediately before `dst`.
-fn insert_tree_before(dst: &mut ego_tree::NodeMut<Node>, src: &ego_tree::Tree<Node>) {
+/// Insert a cloned tree immediately before `sibling_id`.
+fn insert_tree_before(
+    dst_tree: &mut ego_tree::Tree<Node>,
+    sibling_id: NodeId,
+    src: &ego_tree::Tree<Node>,
+) {
+    let sibling_depth = node_depth(dst_tree, sibling_id);
+    if sibling_depth > MAX_DOM_DEPTH {
+        return;
+    }
     let root = src.root();
-    let mut new_node = dst.insert_before(root.value().clone());
-    append_children_recursive(&mut new_node, &root);
+    let new_id = match dst_tree.get_mut(sibling_id) {
+        Some(mut sib_mut) => sib_mut.insert_before(root.value().clone()).id(),
+        None => return,
+    };
+    append_children_iterative(dst_tree, new_id, root, sibling_depth);
 }
 
-/// Recursively clone a node and all its descendants from a fragment tree.
+/// Iteratively clone a node and all its descendants from a fragment tree.
 fn clone_subtree(node_ref: &ego_tree::NodeRef<Node>) -> ego_tree::Tree<Node> {
     let mut tree = ego_tree::Tree::new(node_ref.value().clone());
-    append_children_recursive(&mut tree.root_mut(), node_ref);
+    let root_id = tree.root().id();
+    append_children_iterative(&mut tree, root_id, *node_ref, 0);
     tree
 }
 
 /// Collect content nodes from a parsed fragment, unwrapping implicit html5ever
-/// wrapper elements (html, head, body) and cloning full subtrees.
+/// wrapper elements (html, head, body) iteratively and cloning full subtrees.
 fn collect_fragment_trees(fragment: &Html) -> Vec<ego_tree::Tree<Node>> {
     let mut trees = Vec::new();
-    fn collect_recursive(
-        node_ref: &ego_tree::NodeRef<Node>,
-        trees: &mut Vec<ego_tree::Tree<Node>>,
-    ) {
-        for child in node_ref.children() {
-            if matches!(child.value(), Node::Document) || is_implicit_wrapper(child.value()) {
-                collect_recursive(&child, trees);
-            } else {
-                trees.push(clone_subtree(&child));
+    let mut stack: Vec<(ego_tree::NodeRef<Node>, usize)> = fragment
+        .tree
+        .root()
+        .children()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|child| (child, 0usize))
+        .collect();
+
+    while let Some((node_ref, depth)) = stack.pop() {
+        if matches!(node_ref.value(), Node::Document) || is_implicit_wrapper(node_ref.value()) {
+            if depth >= MAX_DOM_DEPTH {
+                continue;
             }
+            let children: Vec<_> = node_ref.children().collect();
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        } else {
+            trees.push(clone_subtree(&node_ref));
         }
     }
-    collect_recursive(&fragment.tree.root(), &mut trees);
     trees
 }
 
 fn transplant_children(fragment: &Html, target_html: &mut Html, target_node_id: NodeId) {
     let trees = collect_fragment_trees(fragment);
     for subtree in trees {
-        if let Some(mut target_mut) = target_html.tree.get_mut(target_node_id) {
-            append_tree(&mut target_mut, &subtree);
-        }
+        append_tree(&mut target_html.tree, target_node_id, &subtree);
     }
 }

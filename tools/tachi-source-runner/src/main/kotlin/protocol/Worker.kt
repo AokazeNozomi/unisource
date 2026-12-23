@@ -196,7 +196,7 @@ class Worker(
     init {
         HostInjekt.install()
         // Shims report host failures (unsupported API, browser capability) to the running operation.
-        HostFailures.install { failure -> PackageScope.current()?.currentOperation?.recordHostFailure(failure) }
+        HostFailures.install(hostFailureSink)
         browser = runtime.attach(this)
     }
 
@@ -575,6 +575,10 @@ class Worker(
     }
 
     companion object {
+        private val hostFailureSink = java.util.function.Consumer<Throwable> { failure ->
+            PackageScope.current()?.currentOperation?.recordHostFailure(failure)
+        }
+
         /** Maps a failure to a protocol error (KTD4 error codes; distinct host errors per U3). */
         fun mapError(t: Throwable, task: OperationContext?): WorkerError {
             if (t is WorkerError) return t

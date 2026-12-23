@@ -50,10 +50,22 @@ final class AidokuPlugin extends AidokuPluginBase {
   final WasmSharedState _sharedState;
   final void Function(String line)? _onLog;
   bool _disposed = false;
+  final Completer<void> _disposeCompleter = Completer<void>();
+  final Set<Timer> _activeTimers = <Timer>{};
+  final Set<void Function()> _pendingWakeups = <void Function()>{};
 
   static const int _maxHttpResponseBytes = 32 * 1024 * 1024;
+  static const int _maxSleepSeconds = 30;
   static const Duration _disposeShutdownTimeout = Duration(seconds: 5);
   static const Duration _disposeKillGrace = Duration(milliseconds: 500);
+
+  /// Clamps a plugin-requested sleep duration (in seconds) into `[0, 30]`,
+  /// treating non-finite or negative values as `0`.
+  static int clampSleepSeconds(num seconds) {
+    if (!seconds.isFinite || seconds <= 0) return 0;
+    if (seconds >= _maxSleepSeconds) return _maxSleepSeconds;
+    return seconds.toInt().clamp(0, _maxSleepSeconds);
+  }
 
   RateLimiter? _rateLimiter;
 
@@ -129,9 +141,19 @@ final class AidokuPlugin extends AidokuPluginBase {
       }
       handshakePort.close();
       asyncPort.close();
-      exit.close();
-      semaphore.dispose();
-      sharedState.dispose();
+      if (isolate == null || exit.isExited) {
+        exit.close();
+        semaphore.dispose();
+        sharedState.dispose();
+      } else {
+        unawaited(
+          exit.exited.whenComplete(() {
+            exit.close();
+            semaphore.dispose();
+            sharedState.dispose();
+          }),
+        );
+      }
       rethrow;
     }
 
@@ -154,13 +176,7 @@ final class AidokuPlugin extends AidokuPluginBase {
         if (msg is WasmHttpMsg) {
           await plugin._handleHttpMsg(msg);
         } else if (msg is WasmSleepMsg) {
-          try {
-            if (!plugin._disposed && msg.seconds > 0) {
-              await Future<void>.delayed(Duration(seconds: msg.seconds));
-            }
-          } finally {
-            WasmSemaphore.fromAddress(msg.semaphoreAddress).signal();
-          }
+          await plugin._handleSleepMsg(msg);
         } else if (msg is WasmLogMsg) {
           final line = msg.stackTrace.isEmpty ? '[wasm] ${msg.message}' : '[wasm] ${msg.message}\n${msg.stackTrace}';
           plugin._onLog?.call(line);
@@ -178,6 +194,39 @@ final class AidokuPlugin extends AidokuPluginBase {
     });
 
     return plugin;
+  }
+
+  Future<void> _waitCancellable(Duration duration) {
+    if (_disposed || duration <= Duration.zero) return Future<void>.value();
+    final completer = Completer<void>();
+    late final Timer timer;
+    void finish() {
+      _activeTimers.remove(timer);
+      _pendingWakeups.remove(finish);
+      if (timer.isActive) timer.cancel();
+      if (!completer.isCompleted) completer.complete();
+    }
+
+    timer = Timer(duration, finish);
+    _activeTimers.add(timer);
+    _pendingWakeups.add(finish);
+    return completer.future;
+  }
+
+  Future<void> _handleSleepMsg(WasmSleepMsg msg) async {
+    try {
+      final int seconds = clampSleepSeconds(msg.seconds);
+      if (!_disposed && seconds > 0) {
+        await _waitCancellable(Duration(seconds: seconds));
+      }
+    } finally {
+      if (_disposed && !_sharedState.isDisposed) {
+        _sharedState.writeError();
+      }
+      if (!_semaphore.isDisposed) {
+        _semaphore.signal();
+      }
+    }
   }
 
   Future<void> _handleHttpMsg(WasmHttpMsg msg) async {
@@ -208,7 +257,7 @@ final class AidokuPlugin extends AidokuPluginBase {
         if (limiter != null) {
           final Duration wait = limiter.waitDuration();
           if (wait > Duration.zero) {
-            await Future<void>.delayed(wait);
+            await _waitCancellable(wait);
           }
           if (_disposed) {
             _sharedState.writeError();
@@ -229,17 +278,35 @@ final class AidokuPlugin extends AidokuPluginBase {
           request.bodyBytes = Uint8List.fromList(msg.body!);
         }
         final elapsed = Stopwatch()..start();
-        final http.StreamedResponse response = await _httpClient.send(request).timeout(attemptTimeout);
+        final Future<http.StreamedResponse> sendFuture = _httpClient.send(request).timeout(attemptTimeout);
+        final http.StreamedResponse? maybeResponse = await Future.any<http.StreamedResponse?>(
+          <Future<http.StreamedResponse?>>[
+            sendFuture,
+            _disposeCompleter.future.then((_) => null),
+          ],
+        );
+        if (_disposed || maybeResponse == null) {
+          unawaited(
+            sendFuture.then(
+              (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
+              onError: (Object _, StackTrace _) {},
+            ),
+          );
+          _sharedState.writeError();
+          return;
+        }
+        final http.StreamedResponse response = maybeResponse;
         final Duration remaining = attemptTimeout - elapsed.elapsed;
         final Uint8List body = await _readBoundedResponseBody(
           response,
           maxBytes: _maxHttpResponseBytes,
           timeout: remaining <= Duration.zero ? Duration.zero : remaining,
+          abort: _disposeCompleter.future,
         );
 
         if (response.statusCode == 429 && attempt < maxRetries) {
           final int delayMs = _retryDelayMs(response.headers['retry-after'], attempt);
-          await Future<void>.delayed(Duration(milliseconds: delayMs));
+          await _waitCancellable(Duration(milliseconds: delayMs));
           continue;
         }
 
@@ -252,10 +319,12 @@ final class AidokuPlugin extends AidokuPluginBase {
         return;
       }
     } on Object {
-      _sharedState.writeError();
+      if (!_sharedState.isDisposed) {
+        _sharedState.writeError();
+      }
     } finally {
       if (!_semaphore.isDisposed) {
-        WasmSemaphore.fromAddress(msg.semaphoreAddress).signal();
+        _semaphore.signal();
       }
     }
   }
@@ -264,6 +333,7 @@ final class AidokuPlugin extends AidokuPluginBase {
     http.StreamedResponse response, {
     required int maxBytes,
     required Duration timeout,
+    Future<void>? abort,
   }) async {
     Future<void> cancelStream() async {
       try {
@@ -322,6 +392,13 @@ final class AidokuPlugin extends AidokuPluginBase {
     timer = Timer(timeout, () {
       fail(TimeoutException('HTTP response body timed out after $timeout', timeout));
     });
+    if (abort != null) {
+      unawaited(
+        abort.then((_) {
+          fail(const AidokuIsolateExitedException('http'));
+        }),
+      );
+    }
     return done.future;
   }
 
@@ -508,10 +585,18 @@ final class AidokuPlugin extends AidokuPluginBase {
   }
 
   /// Shut down the WASM background isolate and free native resources once the
-  /// isolate exits (or after a bounded fallback). Idempotent.
+  /// isolate exits. Native semaphore and shared-state memory are never freed
+  /// while the worker isolate is still alive. Idempotent.
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    if (!_disposeCompleter.isCompleted) _disposeCompleter.complete();
+    for (final void Function() wakeup in _pendingWakeups.toList()) {
+      wakeup();
+    }
+    _activeTimers.clear();
+    _pendingWakeups.clear();
+
     _wasmCmdPort.send(const WasmShutdownCmd());
     // Fail in-flight and subsequent calls immediately without closing the exit
     // listener yet, so we only free native memory once the isolate has stopped.
@@ -534,8 +619,9 @@ final class AidokuPlugin extends AidokuPluginBase {
     }
 
     final timer = Timer(_disposeShutdownTimeout, () {
-      _isolate.kill(priority: Isolate.immediate);
-      unawaited(_exit.exited.timeout(_disposeKillGrace, onTimeout: () {}).whenComplete(cleanupNative));
+      if (!_exit.isExited) {
+        _isolate.kill(priority: Isolate.immediate);
+      }
     });
     unawaited(
       _exit.exited.whenComplete(() {

@@ -33,6 +33,8 @@
   'use strict';
   const H = globalThis.__pbHost;
   const { toBytes } = globalThis.__pbBytes;
+  const { normalizeDomain, isAllowedCookieDomain, parseUrlParts, pathMatches, isCookieExpired } =
+    globalThis.__pbCookies;
 
   let state = {};
   let secureState = {};
@@ -51,6 +53,8 @@
   }
 
   function clearanceFor(host) {
+    const now = Date.now();
+    for (const c of clearances) evictExpired(c.cookies, now);
     return clearances.find(
       (c) => domainMatches(host, c.host) || c.cookies.some((k) => k.domain && domainMatches(host, k.domain)),
     );
@@ -63,10 +67,22 @@
   }
 
   function domainMatches(host, domain) {
-    if (!domain) return true;
-    const d = String(domain).replace(/^\./, '').toLowerCase();
-    const h = String(host).toLowerCase();
-    return h === d || h.endsWith('.' + d);
+    if (!domain) return false;
+    return isAllowedCookieDomain(host, domain);
+  }
+
+  function cookieMatchesUrl(cookie, urlParts, nowMs) {
+    if (!cookie || isCookieExpired(cookie, nowMs)) return false;
+    if (cookie.domain && !domainMatches(urlParts.host, cookie.domain)) return false;
+    if (cookie.secure && urlParts.scheme !== 'https') return false;
+    if (!pathMatches(urlParts.path, cookie.path)) return false;
+    return true;
+  }
+
+  function evictExpired(jar, nowMs) {
+    for (let i = jar.length - 1; i >= 0; i--) {
+      if (isCookieExpired(jar[i], nowMs)) jar.splice(i, 1);
+    }
   }
 
   function encodeBody(data, headers) {
@@ -93,16 +109,34 @@
       this.requestTimeout = info.requestTimeout ?? 20000;
       const jar = [];
       this._jar = jar;
+      const sameCookieKey = (a, b) =>
+        a.name === b.name &&
+        normalizeDomain(a.domain) === normalizeDomain(b.domain) &&
+        (a.path || '/') === (b.path || '/');
       this.cookieStore = {
-        getAllCookies: () => jar.slice(),
+        getAllCookies: () => {
+          evictExpired(jar, Date.now());
+          return jar.slice();
+        },
         addCookie(cookie) {
-          const i = jar.findIndex((c) => c.name === cookie.name && (c.domain || '') === (cookie.domain || ''));
+          const now = Date.now();
+          evictExpired(jar, now);
+          const i = jar.findIndex((c) => sameCookieKey(c, cookie));
           if (i >= 0) jar.splice(i, 1);
-          jar.push(cookie);
+          if (!isCookieExpired(cookie, now)) jar.push(cookie);
         },
         removeCookie(cookie) {
-          const i = jar.findIndex((c) => c.name === cookie.name && (c.domain || '') === (cookie.domain || ''));
-          if (i >= 0) jar.splice(i, 1);
+          const hasPath = cookie && cookie.path !== undefined && cookie.path !== null;
+          for (let i = jar.length - 1; i >= 0; i--) {
+            const c = jar[i];
+            if (
+              c.name === cookie.name &&
+              normalizeDomain(c.domain) === normalizeDomain(cookie.domain) &&
+              (!hasPath || (c.path || '/') === (cookie.path || '/'))
+            ) {
+              jar.splice(i, 1);
+            }
+          }
         },
       };
       this._nextSlot = 0;
@@ -127,17 +161,22 @@
       if (this.interceptor) request = await this.interceptor.interceptRequest(request);
       const headers = { ...(request.headers || {}) };
       const url = request.url + (request.param ?? '');
-      const host = H.hostOf(url);
+      const urlParts = parseUrlParts(url);
+      const host = urlParts.host;
+      const now = Date.now();
       const cleared = clearanceFor(host);
       // One value per cookie name: a browser clearance, then the manager's
       // store (later `Set-Cookie`s), then the request's own cookies, which
       // win. A source that pairs a cookie with a header carrying the same
       // token must not see a second, stale copy of that cookie on the wire.
+      evictExpired(this._jar, now);
       const jar = new Map();
       for (const c of (cleared && cleared.cookies) || []) {
-        if (!c.domain || domainMatches(host, c.domain)) jar.set(c.name, c.value);
+        if (cookieMatchesUrl(c, urlParts, now)) jar.set(c.name, c.value);
       }
-      for (const c of this._jar) if (domainMatches(host, c.domain)) jar.set(c.name, c.value);
+      for (const c of this._jar) {
+        if (cookieMatchesUrl(c, urlParts, now)) jar.set(c.name, c.value);
+      }
       for (const c of request.cookies || []) jar.set(c.name, c.value);
       let cookieData = '';
       for (const [name, value] of jar) cookieData += name + '=' + value + ';';
@@ -249,10 +288,19 @@
       }
       headers[k] = String(req.headers[k]);
     }
+    const urlParts = parseUrlParts(url);
+    const now = Date.now();
     const seed = new Map();
     const prior = clearanceFor(host);
-    for (const c of (prior && prior.cookies) || []) seed.set(c.name, c);
-    for (const m of managers) for (const c of m._jar) if (domainMatches(host, c.domain)) seed.set(c.name, c);
+    for (const c of (prior && prior.cookies) || []) {
+      if (cookieMatchesUrl(c, urlParts, now)) seed.set(c.name, c);
+    }
+    for (const m of managers) {
+      evictExpired(m._jar, now);
+      for (const c of m._jar) {
+        if (cookieMatchesUrl(c, urlParts, now)) seed.set(c.name, c);
+      }
+    }
     for (const c of req.cookies || []) seed.set(c.name, c);
     const result = await H.cloudflareBypass(
       globalThis.__pbPlain({
@@ -264,14 +312,33 @@
           value: String(c.value),
           domain: c.domain ? String(c.domain) : undefined,
           path: c.path ? String(c.path) : undefined,
+          expires: c.expires,
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
         })),
       }),
     );
+    const resultNow = Date.now();
+    const clearedCookies = [];
+    for (const c of result.cookies || []) {
+      if (!c || !c.name) continue;
+      if (c.domain && !isAllowedCookieDomain(host, c.domain)) continue;
+      const cookie = {
+        name: String(c.name),
+        value: String(c.value ?? ''),
+        domain: c.domain ? normalizeDomain(c.domain) : host,
+        path: c.path ? String(c.path) : '/',
+        expires: c.expires !== undefined && c.expires !== null ? c.expires : undefined,
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+      };
+      if (!isCookieExpired(cookie, resultNow)) clearedCookies.push(cookie);
+    }
     clearances = clearances.filter((c) => c.host !== host);
     clearances.push({
       host,
       userAgent: result.userAgent || userAgent,
-      cookies: (result.cookies || []).map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })),
+      cookies: clearedCookies,
     });
   }
 

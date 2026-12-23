@@ -38,6 +38,8 @@ final class WebViewExecution {
             domain: c['domain'] as String?,
             path: c['path'] as String?,
             expires: c['expires'] is String ? DateTime.tryParse(c['expires']! as String) : null,
+            secure: c['secure'] == true,
+            httpOnly: c['httpOnly'] == true,
           ),
     ],
   );

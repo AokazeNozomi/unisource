@@ -162,13 +162,25 @@ StrokeStyleData deserializeStrokeStyle(Uint8List bytes) {
 // Rendering helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum stroke width permitted by [strokePath] to prevent CPU hangs in
+/// `img.drawLine` on extreme plugin-controlled thicknesses.
+const double maxCanvasStrokeWidth = 1024.0;
+
+/// Maximum absolute path coordinate magnitude accepted by [fillPath] and
+/// [strokePath].
+const double _maxCanvasCoord = 65536.0;
+
+bool _isValidCoord(double value) => value.isFinite && value.abs() <= _maxCanvasCoord;
+
+int _clampChannel(double v) => v.isFinite ? (v * 255).round().clamp(0, 255) : 0;
+
 /// Convert float RGBA (0.0–1.0) to an `img.ColorRgba8`.
 img.ColorRgba8 _toRgba8(double r, double g, double b, double a) {
   return img.ColorRgba8(
-    (r * 255).round().clamp(0, 255),
-    (g * 255).round().clamp(0, 255),
-    (b * 255).round().clamp(0, 255),
-    (a * 255).round().clamp(0, 255),
+    _clampChannel(r),
+    _clampChannel(g),
+    _clampChannel(b),
+    _clampChannel(a),
   );
 }
 
@@ -182,6 +194,12 @@ void fillPath(img.Image image, List<PathOp> ops, double r, double g, double b, d
   final img.ColorRgba8 color = _toRgba8(r, g, b, a);
   final List<_Rect> rects = _extractRects(ops);
   for (final rect in rects) {
+    if (!_isValidCoord(rect.x) ||
+        !_isValidCoord(rect.y) ||
+        !_isValidCoord(rect.x + rect.w) ||
+        !_isValidCoord(rect.y + rect.h)) {
+      continue;
+    }
     img.fillRect(
       image,
       x1: rect.x.round(),
@@ -198,6 +216,8 @@ void fillPath(img.Image image, List<PathOp> ops, double r, double g, double b, d
 /// Only supports LineTo segments. Curves and arcs are silently skipped.
 // TODO: support QuadTo, CubicTo, and Arc stroke rendering
 void strokePath(img.Image image, List<PathOp> ops, StrokeStyleData style) {
+  if (!style.width.isFinite || style.width <= 0.0) return;
+  final double thickness = style.width.clamp(0.0, maxCanvasStrokeWidth);
   final img.ColorRgba8 color = _toRgba8(
     style.color.r.toDouble(),
     style.color.g.toDouble(),
@@ -206,23 +226,36 @@ void strokePath(img.Image image, List<PathOp> ops, StrokeStyleData style) {
   );
   var cx = 0.0;
   var cy = 0.0;
+  var hasValidPoint = true;
   for (final op in ops) {
     switch (op) {
       case MoveToOp():
-        cx = op.x;
-        cy = op.y;
+        if (_isValidCoord(op.x) && _isValidCoord(op.y)) {
+          cx = op.x;
+          cy = op.y;
+          hasValidPoint = true;
+        } else {
+          hasValidPoint = false;
+        }
       case LineToOp():
-        img.drawLine(
-          image,
-          x1: cx.round(),
-          y1: cy.round(),
-          x2: op.x.round(),
-          y2: op.y.round(),
-          color: color,
-          thickness: style.width,
-        );
+        if (!_isValidCoord(op.x) || !_isValidCoord(op.y)) {
+          hasValidPoint = false;
+          continue;
+        }
+        if (hasValidPoint) {
+          img.drawLine(
+            image,
+            x1: cx.round(),
+            y1: cy.round(),
+            x2: op.x.round(),
+            y2: op.y.round(),
+            color: color,
+            thickness: thickness,
+          );
+        }
         cx = op.x;
         cy = op.y;
+        hasValidPoint = true;
       case CloseOp():
       // No-op for stroke.
       case QuadToOp():
@@ -278,6 +311,9 @@ List<_Rect> _extractRects(List<PathOp> ops) {
 
 _Rect? _rectFromPoints(List<(double, double)> points) {
   if (points.length < 4 || points.length > 5) return null;
+  for (final (double x, double y) in points) {
+    if (!_isValidCoord(x) || !_isValidCoord(y)) return null;
+  }
   double minX = points[0].$1;
   double maxX = points[0].$1;
   double minY = points[0].$2;

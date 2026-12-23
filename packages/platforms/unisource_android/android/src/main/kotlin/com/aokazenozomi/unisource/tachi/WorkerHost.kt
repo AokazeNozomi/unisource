@@ -12,6 +12,7 @@ import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.io.PrintStream
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The shared protocol worker inside the `:source_runtime` process (KTD17).
@@ -20,9 +21,14 @@ import java.io.PrintStream
  * closes) the process exits, so the app always observes the end as a binder
  * death and no class loader or WebView state outlives a worker.
  */
-internal class WorkerHost(private val context: Context) {
+internal class WorkerHost(
+    private val context: Context,
+    private val challengeLauncher: com.aokazenozomi.unisource.webview.ChallengeLauncher,
+) {
     private val lock = Any()
     private var session: Session? = null
+    private val activeChallengeSolver =
+        AtomicReference<eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeSolver?>(null)
 
     val runtime: AndroidPackageRuntime by lazy { AndroidPackageRuntime(context) }
 
@@ -47,15 +53,26 @@ internal class WorkerHost(private val context: Context) {
         val s = Session(pipe, replyTo)
         session = s
         installErr(replyTo)
-        // Interactive runs only: a Cloudflare challenge opens the visible
-        // challenge Activity (unattended runs keep interaction-required).
-        eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor.challengeSolver =
-            started.challengeTimeoutMs?.let { bound ->
+        // Interactive runs only: seal CloudflareInterceptor write-once before any extension loads.
+        // In interactive mode, delegate through WorkerHost's private AtomicReference so shutdown can
+        // stop solving without ever leaving CloudflareInterceptor mutable.
+        val sealedSolver = started.challengeTimeoutMs?.let { bound ->
+            activeChallengeSolver.set(
                 eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeSolver { challenge ->
-                    val finished = com.aokazenozomi.unisource.webview.ChallengeLauncher.solve(context, challenge.url, challenge.userAgent, bound)
+                    runtime.webViews.markWebViewTouched(challenge.environment)
+                    val finished = challengeLauncher.solve(
+                        challenge.url,
+                        challenge.userAgent,
+                        bound,
+                    )
                     if (finished) eu.kanade.tachiyomi.network.interceptor.CloudflareSolution() else null
-                }
+                },
+            )
+            eu.kanade.tachiyomi.network.interceptor.CloudflareChallengeSolver { challenge ->
+                activeChallengeSolver.get()?.solve(challenge)
             }
+        }
+        eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor.sealChallengeSolver(sealedSolver)
         Thread({
             val code = try {
                 started.worker.run()
@@ -63,8 +80,8 @@ internal class WorkerHost(private val context: Context) {
                 Log.e(TAG, "worker crashed", t)
                 70
             } finally {
+                activeChallengeSolver.set(null)
                 runCatching { started.close() }
-                eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor.challengeSolver = null
             }
             s.exit(code)
         }, "tachi-worker").apply { isDaemon = true }.start()

@@ -14,7 +14,6 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -28,10 +27,6 @@ import java.util.concurrent.CopyOnWriteArrayList
  * interaction-required.
  */
 class BrowserCookiesAndChallengeTest {
-    @AfterEach
-    fun reset() {
-        CloudflareInterceptor.challengeSolver = null
-    }
 
     @Test
     fun `browser cookies are copied into the package jar on each request`() {
@@ -80,9 +75,13 @@ class BrowserCookiesAndChallengeTest {
         }
     }
 
-    private fun client(jar: PackageCookieJar, site: CloudflareSite) = OkHttpClient.Builder()
+    private fun client(
+        jar: PackageCookieJar,
+        site: CloudflareSite,
+        solver: CloudflareChallengeSolver? = null,
+    ) = OkHttpClient.Builder()
         .cookieJar(jar)
-        .addInterceptor(CloudflareInterceptor())
+        .addInterceptor(CloudflareInterceptor(null, solver))
         .addInterceptor(site)
         .build()
 
@@ -92,7 +91,7 @@ class BrowserCookiesAndChallengeTest {
     fun `without a solver a challenge fails as interaction-required`() {
         val jar = PackageCookieJar()
         val site = CloudflareSite(jar)
-        assertThrows<InteractionRequiredException> { client(jar, site).newCall(request()).execute() }
+        assertThrows<InteractionRequiredException> { client(jar, site, null).newCall(request()).execute() }
         assertEquals(1, site.seen.size)
     }
 
@@ -102,13 +101,13 @@ class BrowserCookiesAndChallengeTest {
         val browser = CopyOnWriteArrayList<Cookie>()
         jar.browserCookies = { url -> browser.filter { it.matches(url) } }
         val shown = CopyOnWriteArrayList<Pair<String, String?>>()
-        CloudflareInterceptor.challengeSolver = CloudflareChallengeSolver { challenge ->
+        val solver = CloudflareChallengeSolver { challenge ->
             shown += challenge.url to challenge.userAgent
             browser += Cookie.Builder().name("cf_clearance").value("solved").hostOnlyDomain("site.test").path("/").build()
             CloudflareSolution()
         }
         val site = CloudflareSite(jar)
-        client(jar, site).newCall(request()).execute().use { assertEquals(200, it.code) }
+        client(jar, site, solver).newCall(request()).execute().use { assertEquals(200, it.code) }
         assertEquals(listOf("https://site.test/manga" to "UA/1"), shown.toList())
         assertEquals(2, site.seen.size)
     }
@@ -116,9 +115,10 @@ class BrowserCookiesAndChallengeTest {
     @Test
     fun `a challenge the user did not finish fails as interaction-required`() {
         val jar = PackageCookieJar()
-        CloudflareInterceptor.challengeSolver = CloudflareChallengeSolver { null }
         val site = CloudflareSite(jar)
-        assertThrows<InteractionRequiredException> { client(jar, site).newCall(request()).execute() }
+        assertThrows<InteractionRequiredException> {
+            client(jar, site, CloudflareChallengeSolver { null }).newCall(request()).execute()
+        }
         assertEquals(1, site.seen.size)
     }
 }

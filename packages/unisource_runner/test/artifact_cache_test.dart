@@ -108,4 +108,56 @@ void main() {
       ..release();
     await check(lease.readVerified()).throws<StateError>();
   });
+
+  test('rejects path-traversal and non-64-hex digests without touching external .bin files', () async {
+    final victim = File(p.join(temp.path, 'victim.bin'))..writeAsBytesSync(utf8.encode('keep me'));
+    final invalidDigests = <String>[
+      '../escape',
+      '../../victim',
+      '../../../victim',
+      '/abs/path',
+      p.join(temp.path, 'victim'),
+      r'foo\bar',
+      '',
+      'a' * 63,
+      'a' * 65,
+      'A' * 64,
+      'g' * 64,
+      '${'a' * 63}\u0000',
+    ];
+
+    var verifierCalled = false;
+    for (final bad in invalidDigests) {
+      final badBinding = ArtifactBinding(sha256: bad, kind: 'jar', version: '1');
+      await check(
+        because: 'admit must reject "$bad"',
+        cache.admit(
+          bytes,
+          binding: badBinding,
+          profile: profile,
+          verifier: (_, _) => verifierCalled = true,
+        ),
+      ).throws<ArgumentError>();
+      await check(
+        because: 'lookup must reject "$bad"',
+        cache.lookup(
+          binding: badBinding,
+          profile: profile,
+          verifier: (_, _) => verifierCalled = true,
+        ),
+      ).throws<ArgumentError>();
+      await check(
+        because: 'evict must reject "$bad"',
+        cache.evict(badBinding, profile),
+      ).throws<ArgumentError>();
+      check(
+        because: 'leaseCount must reject "$bad"',
+        () => cache.leaseCount(badBinding, profile),
+      ).throws<ArgumentError>();
+    }
+
+    check(verifierCalled).isFalse();
+    check(victim.existsSync()).isTrue();
+    check(victim.readAsStringSync()).equals('keep me');
+  });
 }

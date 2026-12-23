@@ -57,9 +57,14 @@ abstract base class WorkerRequest<R extends ProtocolPayload> implements Protocol
 pb.ArtifactBinding artifactToProto(ArtifactBinding a) =>
     pb.ArtifactBinding(sha256: a.sha256, kind: a.kind, version: a.version);
 
+final RegExp _lowercaseHex = RegExp(r'^[0-9a-f]+$');
+
 ArtifactBinding artifactFromProto(pb.ArtifactBinding a) {
   if (a.sha256.isEmpty || a.kind.isEmpty || a.version.isEmpty) {
     throw const FormatException('ArtifactBinding is missing sha256, kind, or version');
+  }
+  if (!_lowercaseHex.hasMatch(a.sha256)) {
+    throw FormatException('ArtifactBinding sha256 must be lowercase hexadecimal: "${a.sha256}"');
   }
   return ArtifactBinding(sha256: a.sha256, kind: a.kind, version: a.version);
 }

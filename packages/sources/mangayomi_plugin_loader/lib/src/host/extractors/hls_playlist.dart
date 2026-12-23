@@ -121,13 +121,18 @@ bool shouldRethrowExtractorError(Object error, {CancellationToken? cancel}) {
     return f is InteractionRequiredFailure ||
         f is CancelledFailure ||
         f.message.contains('[capture-miss]') ||
+        f.message.contains('[resource-limit]') ||
         f.message.contains('No committed capture');
   }
   if (error is HostCallError) {
     return error.message.contains('[capture-miss]') ||
         error.message.contains('[interaction-required]') ||
+        error.message.contains('[resource-limit]') ||
         error.message.contains('[cancelled]');
   }
   final text = '$error';
-  return text.contains('[capture-miss]') || text.contains('[interaction-required]') || text.contains('[cancelled]');
+  return text.contains('[capture-miss]') ||
+      text.contains('[interaction-required]') ||
+      text.contains('[resource-limit]') ||
+      text.contains('[cancelled]');
 }

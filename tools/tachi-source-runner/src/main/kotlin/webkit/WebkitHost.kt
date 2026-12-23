@@ -7,13 +7,30 @@ import android.webkit.ValueCallback
 import android.webkit.WebView
 import unisource.tachi.host.PackageScope
 import unisource.tachi.shim.HostBackends
+import unisource.tachi.shim.UnsupportedHostApi
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Installs the KTD20 android.webkit translation backends. */
 object WebkitHost {
+    private val activeBridge = AtomicReference<BrowserBridge?>(null)
+    private val backendsInstalled = AtomicBoolean(false)
+
     fun install(bridge: BrowserBridge) {
-        HostBackends.install({ view: WebView -> WebViewTranslation(view, bridge) }, PackageCookieManager)
+        PackageScope.requireHostCaller("WebkitHost.install", WebkitHost::class.java)
+        activeBridge.set(bridge)
+        if (backendsInstalled.compareAndSet(false, true)) {
+            HostBackends.install(
+                { view: WebView ->
+                    val current = activeBridge.get()
+                        ?: throw UnsupportedHostApi("android.webkit.WebView (no browser backend installed)")
+                    WebViewTranslation(view, current)
+                },
+                PackageCookieManager,
+            )
+        }
     }
 
     val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -38,8 +55,9 @@ object PackageCookieManager : CookieManager() {
     }
 
     override fun setCookie(url: String, value: String, callback: ValueCallback<Boolean>?) {
+        val env = PackageScope.require("CookieManager")
         setCookie(url, value)
-        callback?.let { cb -> WebkitHost.mainHandler.post { cb.onReceiveValue(true) } }
+        callback?.let { cb -> WebkitHost.mainHandler.post { PackageScope.bind(env) { cb.onReceiveValue(true) } } }
     }
 
     override fun getCookie(url: String): String? {
@@ -49,19 +67,21 @@ object PackageCookieManager : CookieManager() {
     }
 
     override fun removeSessionCookies(callback: ValueCallback<Boolean>?) {
-        val jar = jar()
+        val env = PackageScope.require("CookieManager")
+        val jar = env.cookieJar
         jar.all().filter { !it.persistent }.forEach { c ->
             jar.saveFromResponse(
                 okhttp3.HttpUrl.Builder().scheme("https").host(c.domain).build(),
                 listOf(Cookie.Builder().name(c.name).value("").domain(c.domain).path(c.path).expiresAt(0).build()),
             )
         }
-        callback?.let { cb -> WebkitHost.mainHandler.post { cb.onReceiveValue(true) } }
+        callback?.let { cb -> WebkitHost.mainHandler.post { PackageScope.bind(env) { cb.onReceiveValue(true) } } }
     }
 
     override fun removeAllCookies(callback: ValueCallback<Boolean>?) {
-        jar().clear()
-        callback?.let { cb -> WebkitHost.mainHandler.post { cb.onReceiveValue(true) } }
+        val env = PackageScope.require("CookieManager")
+        env.cookieJar.clear()
+        callback?.let { cb -> WebkitHost.mainHandler.post { PackageScope.bind(env) { cb.onReceiveValue(true) } } }
     }
 
     override fun hasCookies(): Boolean = jar().all().isNotEmpty()

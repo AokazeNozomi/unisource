@@ -714,13 +714,20 @@ d_m3Op  (MemGrow)
 
         if (M3_LIKELY(numPagesToGrow))
         {
-            u32 requiredPages = memory->numPages + numPagesToGrow;
-
-            M3Result r = ResizeMemory (runtime, requiredPages);
-            if (r)
+            if ((u32)numPagesToGrow > memory->maxPages || memory->numPages > memory->maxPages - (u32)numPagesToGrow)
+            {
                 _r0 = -1;
+            }
+            else
+            {
+                u32 requiredPages = memory->numPages + (u32)numPagesToGrow;
 
-            _mem = memory->mallocated;
+                M3Result r = ResizeMemory (runtime, requiredPages);
+                if (r)
+                    _r0 = -1;
+
+                _mem = memory->mallocated;
+            }
         }
     }
     else

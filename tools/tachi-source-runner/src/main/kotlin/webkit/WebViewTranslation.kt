@@ -6,10 +6,12 @@ import android.webkit.ValueCallback
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import unisource.tachi.extensions.HostApiClassLoader
 import unisource.tachi.host.CapabilityUnavailableException
 import unisource.tachi.host.HostOperationException
 import unisource.tachi.host.InteractionRequiredException
 import unisource.tachi.host.PackageEnvironment
+import unisource.tachi.host.PackageScope
 import unisource.tachi.protocol.ErrorCode
 import unisource.tachi.protocol.HostBrowserClose
 import unisource.tachi.protocol.HostBrowserEvaluate
@@ -158,7 +160,11 @@ class WebViewTranslation(private val view: WebView, private val bridge: BrowserB
     private fun pullCookies(session: String, url: String) = cookies.pull(session, url)
 
     private fun onMain(block: () -> Unit) {
-        WebkitHost.mainHandler.post { if (!view.isDestroyed) block() }
+        WebkitHost.mainHandler.post {
+            if (!view.isDestroyed) {
+                PackageScope.bind(environment) { block() }
+            }
+        }
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>) {
@@ -346,11 +352,13 @@ class WebViewTranslation(private val view: WebView, private val bridge: BrowserB
             )
         }
         EXECUTOR.execute {
-            try {
-                method.isAccessible = true
-                method.invoke(target, message)
-            } catch (e: Exception) {
-                System.err.println("[webkit] JavascriptInterface '$name' threw: ${e.cause ?: e}")
+            PackageScope.bind(environment) {
+                try {
+                    method.isAccessible = true
+                    method.invoke(target, message)
+                } catch (e: Exception) {
+                    System.err.println("[webkit] JavascriptInterface '$name' threw: ${e.cause ?: e}")
+                }
             }
         }
     }
@@ -388,7 +396,7 @@ class WebViewTranslation(private val view: WebView, private val bridge: BrowserB
         val future = CompletableFuture<T>()
         WebkitHost.mainHandler.post {
             try {
-                future.complete(block())
+                future.complete(PackageScope.bind(environment) { block() })
             } catch (t: Throwable) {
                 future.completeExceptionally(t)
             }
@@ -421,7 +429,15 @@ class WebViewTranslation(private val view: WebView, private val bridge: BrowserB
         const val SUBRESOURCE_WARNING =
             "degraded: subresource observation unavailable (shouldInterceptRequest sees main-frame loadUrl navigations only)"
         const val OUTCOME_CLOSED = "closed"
-        private val EXECUTOR = Executors.newCachedThreadPool { r -> Thread(r, "tachi-browser").apply { isDaemon = true } }
+        private val API_CLASS_LOADER: ClassLoader =
+            HostApiClassLoader(WebViewTranslation::class.java.classLoader)
+
+        private val EXECUTOR = Executors.newCachedThreadPool { r ->
+            Thread(r, "tachi-browser").apply {
+                isDaemon = true
+                contextClassLoader = API_CLASS_LOADER
+            }
+        }
 
         /** Channel names the browser message channel accepts (protocol 1.1, `BrowserMessageChannel`). */
         val CHANNEL_NAME = Regex("^[A-Za-z_$][A-Za-z0-9_$]*$")

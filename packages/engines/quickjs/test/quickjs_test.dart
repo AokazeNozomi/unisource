@@ -117,6 +117,19 @@ void main() {
           .throws<JsConversionException>();
     });
 
+    test('toDart charges error fields and object keys against conversion budget even without memoryLimit', () {
+      // Without memoryLimit or explicit maxUnits, a default cap still bounds conversion.
+      check(runtime.memoryLimit).isNull();
+      final JsValue errorArray = context.eval('Array(500).fill(new Error("x".repeat(100000)))');
+      check(() => context.toDart(errorArray)).throws<JsConversionBudgetExceeded>();
+      // Explicit tight budget also catches error message/stack lengths.
+      check(() => context.toDart(context.eval('new Error("a".repeat(200))'), maxUnits: 100))
+          .throws<JsConversionBudgetExceeded>();
+      // Object keys are charged against the conversion budget.
+      check(() => context.toDart(context.eval('({ ["k".repeat(200)]: 1 })'), maxUnits: 100))
+          .throws<JsConversionBudgetExceeded>();
+    });
+
     test('calls host functions and turns Dart exceptions into JS errors', () {
       final JsValue global = context.global;
       global.setProperty(
@@ -287,6 +300,54 @@ void main() {
       check(runtime.peakAllocatedBytes).isLessOrEqual(limit);
     });
 
+    test('describing an exception reads name/message/stack directly without invoking unrelated getters', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      try {
+        context.eval('''
+          globalThis.unrelatedGetterRan = false;
+          throw {
+            name: "CustomError",
+            message: "expected message",
+            get unrelated() {
+              globalThis.unrelatedGetterRan = true;
+              return "boom";
+            }
+          };
+        ''');
+        throw StateError('expected a JsException');
+      } on JsException catch (e) {
+        check(e.name).equals('CustomError');
+        check(e.message).equals('expected message');
+      }
+      check(context.toDart(context.eval('globalThis.unrelatedGetterRan'))).equals(false);
+    });
+
+    test('exception thrown on an expired deadline does not extend deadline or run getters', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      context.eval('''
+        globalThis.getterRan = false;
+        globalThis.makeBomb = function() {
+          throw {
+            get name() { globalThis.getterRan = true; return "Bomb"; },
+            get message() { globalThis.getterRan = true; return "ran"; },
+            get stack() { globalThis.getterRan = true; return "stack"; }
+          };
+        };
+      ''').dispose();
+      // Set an already-expired deadline before invoking a throwing function.
+      runtime.deadlineNanoseconds = QuickJs.nowNanoseconds() - 1;
+      check(() => context.eval('makeBomb()')).throws<JsException>();
+      // Clear deadline to inspect whether any getter executed.
+      runtime
+        ..clearInterrupt()
+        ..deadlineNanoseconds = null;
+      check(context.toDart(context.eval('globalThis.getterRan'))).equals(false);
+    });
+
     test('uncatchable deadline interrupt across host callback cannot be caught by JS', () {
       final runtime = JsRuntime()..maxStackSize = safeStackLimit();
       addTearDown(runtime.dispose);
@@ -304,6 +365,48 @@ void main() {
         ).throws<JsException>()
         ..has((JsException e) => e.kind, 'kind').equals(JsErrorKind.interrupted)
         ..has((JsException e) => e.interruptReason, 'interruptReason').equals(JsInterruptReason.deadline);
+    });
+
+    test('uncatchable error thrown from host callback cannot be caught by JS', () {
+      final runtime = JsRuntime()..maxStackSize = safeStackLimit();
+      addTearDown(runtime.dispose);
+      final JsContext context = runtime.newContext();
+      context.global.setProperty(
+        'abortHost',
+        context.newHostFunction('abortHost', (JsContext c, JsValue self, List<JsValue> args) {
+          throw JsException(
+            name: 'InternalError',
+            message: 'host uncatchable abort',
+            isUncatchable: true,
+          );
+        }),
+      );
+      context.global.setProperty(
+        'interruptHost',
+        context.newHostFunction('interruptHost', (JsContext c, JsValue self, List<JsValue> args) {
+          throw JsException(
+            name: 'InternalError',
+            message: 'interrupted',
+            kind: JsErrorKind.interrupted,
+          );
+        }),
+      );
+      check(
+          () => context.eval(
+            '(() => { try { abortHost(); return "no"; } catch (e) { return "caught"; } })()',
+          ),
+        ).throws<JsException>()
+        ..has((JsException e) => e.isUncatchable, 'isUncatchable').isTrue()
+        ..has((JsException e) => e.name, 'name').equals('InternalError')
+        ..has((JsException e) => e.message, 'message').equals('host uncatchable abort');
+      check(
+          () => context.eval(
+            '(() => { try { interruptHost(); return "no"; } catch (e) { return "caught"; } })()',
+          ),
+        ).throws<JsException>()
+        ..has((JsException e) => e.isUncatchable, 'isUncatchable').isTrue()
+        ..has((JsException e) => e.name, 'name').equals('InternalError')
+        ..has((JsException e) => e.message, 'message').equals('interrupted');
     });
 
     test('uncatchable OOM across host callback cannot be caught by JS', () {

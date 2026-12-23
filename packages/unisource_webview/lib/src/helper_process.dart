@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:meta/meta.dart';
 import 'package:unisource_runner/unisource_runner.dart'
     show RedactingLineSink, Redactor, defaultEnvironmentAllowlist, scrubbedEnvironment;
@@ -275,13 +276,33 @@ class HelperProcess {
 
   /// Launches the helper and waits up to [startupTimeout] for its `ready`
   /// (or `fatal`) event. [startupTimeout] has no default: it is a KTD25 limit.
+  /// When [expectedSha256] is provided, the helper binary's SHA-256 is verified
+  /// immediately before every launch.
   static Future<HelperStart> start({
     required String executable,
     required List<String> arguments,
     required Duration startupTimeout,
+    String? expectedSha256,
     HelperLauncher? launcher,
     void Function(String line)? onLog,
   }) async {
+    if (expectedSha256 != null) {
+      final binary = File(executable);
+      if (!binary.existsSync()) {
+        return HelperLaunchFailed('helper binary is missing at $executable');
+      }
+      final String actual;
+      try {
+        actual = crypto.sha256.convert(await binary.readAsBytes()).toString();
+      } on FileSystemException catch (e) {
+        return HelperLaunchFailed('cannot read helper binary at $executable: ${e.message}');
+      }
+      if (actual != expectedSha256.toLowerCase()) {
+        return HelperLaunchFailed(
+          'helper binary at $executable failed SHA-256 verification: got $actual, expected $expectedSha256',
+        );
+      }
+    }
     final HelperLaunchPlan? plan = launcher == null ? resolveHelperLaunch(executable, arguments) : null;
     final Process process;
     try {

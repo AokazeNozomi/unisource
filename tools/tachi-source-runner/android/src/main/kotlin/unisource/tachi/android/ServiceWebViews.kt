@@ -7,8 +7,8 @@ import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.webkit.WebViewFeature
-import unisource.tachi.host.CapabilityUnavailableException
 import unisource.tachi.host.PackageEnvironment
+import unisource.tachi.host.WebViewStorageTracker
 import unisource.tachi.protocol.WorkerBrowser
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -38,15 +38,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ServiceWebViews(private val context: Context) : WorkerBrowser {
     private val main = Handler(Looper.getMainLooper())
     private val used = AtomicBoolean(false)
-
-    /** Packages whose code references android.webkit.WebView (set by the platform at load). */
-    private val browserPackages = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<PackageEnvironment, Boolean>())
+    private val tracker = WebViewStorageTracker(
+        wipeStorage = ::wipe,
+        hasResidualStorage = ::hasWebViewDataOnDisk,
+    )
 
     fun packageLoaded(environment: PackageEnvironment, referencesWebView: Boolean) {
+        tracker.packageLoaded(environment, referencesWebView)
         if (!referencesWebView) return
-        browserPackages += environment
         // Cookies the package's WebViews acquire reach its HTTP calls (U12, carried from U11).
         environment.cookieJar.browserCookies = ::webViewCookies
+    }
+
+    /** Records that the shared WebView/cookie store was touched (challenge Activity, reflective WebView, etc.). */
+    fun markWebViewTouched(environment: PackageEnvironment? = null) {
+        tracker.markWebViewTouched(environment)
     }
 
     /**
@@ -56,6 +62,7 @@ class ServiceWebViews(private val context: Context) : WorkerBrowser {
      * initialize WebView (on the main looper) through this.
      */
     fun webViewCookies(url: okhttp3.HttpUrl): List<okhttp3.Cookie> {
+        tracker.markWebViewTouched(null)
         val cookieHeader = if (Looper.myLooper() == Looper.getMainLooper()) {
             runCatching { CookieManager.getInstance().getCookie(url.toString()) }.getOrNull()
         } else {
@@ -86,12 +93,15 @@ class ServiceWebViews(private val context: Context) : WorkerBrowser {
     }
 
     fun packageClosed(environment: PackageEnvironment) {
-        if (browserPackages.remove(environment)) wipeOrThrow("package ${environment.packageId} closed")
+        tracker.packageClosed(environment)
     }
 
     override fun sourceSessionClosed(environment: PackageEnvironment, sourceId: String) {
-        if (environment in browserPackages) wipeOrThrow("source $sourceId session closed")
+        tracker.sourceSessionClosed(environment, sourceId)
     }
+
+    private fun hasWebViewDataOnDisk(): Boolean =
+        File(context.dataDir, "app_webview_$DATA_DIRECTORY_SUFFIX").exists()
 
     @Volatile private var multiProfile: String? = null
 
@@ -149,12 +159,6 @@ class ServiceWebViews(private val context: Context) : WorkerBrowser {
         if (!done.await(WIPE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) return false
         used.set(true)
         return confirmed.get()
-    }
-
-    private fun wipeOrThrow(reason: String) {
-        if (!wipe()) {
-            throw CapabilityUnavailableException("could not confirm the WebView storage wipe after $reason", "host.browser.wipe")
-        }
     }
 
     companion object {

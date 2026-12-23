@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor;
 import unisource.tachi.host.HostTransport;
 import unisource.tachi.host.SizingReport;
 import unisource.tachi.host.replay.CaptureFormat;
@@ -27,7 +28,7 @@ import mockwebserver3.MockResponse;
 /**
  * Runs the shared Tachi worker inside the app's single embedded VM (U9).
  *
- * The native dispatcher calls {@link #run(long, String)} on a thread it owns
+ * The native dispatcher calls {@link #run(long, long, String)} on a thread it owns
  * and attached to the VM. Protocol frames travel over a native channel instead
  * of a process's stdin/stdout: Dart writes bytes with
  * {@code srt_worker_write}, which {@link IosNatives#read} returns here, and
@@ -50,69 +51,84 @@ import mockwebserver3.MockResponse;
 public final class IosWorkerHost {
     private IosWorkerHost() {}
 
-    private static volatile long stderrWorker;
+    private static final PrintStream DISCARD_STREAM =
+            new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
 
     static {
-        // Worker diagnostics (System.err, and System.out like the desktop main) go to the current worker's
-        // stderr channel, which the supervisor redacts before logging.
-        PrintStream err = new PrintStream(new ChannelOutput(-1, IosNatives.STDERR), true, StandardCharsets.UTF_8);
-        System.setErr(err);
-        System.setOut(err);
+        // Diagnostics before a worker starts are discarded rather than leaking to the host console.
+        System.setErr(DISCARD_STREAM);
+        System.setOut(DISCARD_STREAM);
+        // iOS does not run interactive Cloudflare challenges in-process; seal write-once to null at startup.
+        CloudflareInterceptor.Companion.sealChallengeSolver(null);
     }
 
-    public static int run(long worker, String options) {
-        stderrWorker = worker;
-        Map<String, String> single = new LinkedHashMap<>();
-        Map<String, Long> limits = new LinkedHashMap<>();
-        List<File> replay = new ArrayList<>();
-        List<String> hang = new ArrayList<>();
-        for (String line : options.split("\n")) {
-            int eq = line.indexOf('=');
-            if (eq <= 0) continue;
-            String key = line.substring(0, eq).trim();
-            String value = line.substring(eq + 1).trim();
-            if (key.startsWith("limit.")) limits.put(key.substring(6), Long.parseLong(value));
-            else if (key.equals("replay")) replay.add(new File(value));
-            else if (key.equals("replayHang")) hang.add(value);
-            else single.put(key, value);
-        }
-        // No iOS sizing rule exists yet (KTD25 needs physical-iPhone benchmarks); the desktop rule must not
-        // apply here, so every limit is explicit and reported as overridden.
-        SizingReport sizing = SizingReport.Companion.resolve(limits, null);
-        if (sizing == null) {
-            System.err.println("[ios-worker] every limit must be configured: " + limits.keySet());
-            return 64;
-        }
-        String stateDir = single.get("stateDir");
-        if (stateDir == null) {
-            System.err.println("[ios-worker] stateDir is required");
-            return 64;
-        }
-        long deadlineMs = single.containsKey("nativeDeadlineMs")
-                ? Long.parseLong(single.get("nativeDeadlineMs"))
-                : sizing.getLimits().getOperationDeadlineMs();
-        File root = new File(stateDir);
-        root.mkdirs();
-        HostTransport transport = replay.isEmpty() ? HostTransport.Companion.getLIVE() : replayTransport(replay, Set.copyOf(hang));
-        WorkerOptions workerOptions = new WorkerOptions(
-                sizing,
-                transport,
-                replay.isEmpty() ? "live" : "replay",
-                root,
-                !"false".equals(single.get("browser")),
-                WorkerOptions.DEFAULT_USER_AGENT,
-                new IosPlatform(deadlineMs));
+    public static int run(long worker, long token, String options) {
+        // Worker diagnostics (System.err, and System.out like the desktop main) go to this worker's
+        // stderr channel, which the supervisor redacts before logging. The per-worker capability
+        // token stays private to this worker's channel instances and is never stored in a static field.
+        PrintStream err = new PrintStream(new ChannelOutput(worker, token, IosNatives.STDERR), true, StandardCharsets.UTF_8);
+        System.setErr(err);
+        System.setOut(err);
         try {
-            return new Worker(new ChannelInput(worker), new ChannelOutput(worker, IosNatives.STDOUT), workerOptions, JvmPackageRuntime.INSTANCE).run();
-        } finally {
-            if (transport instanceof AutoCloseable c) {
-                try {
-                    c.close();
-                } catch (Exception e) {
-                    System.err.println("[ios-worker] closing transport: " + e);
-                }
+            Map<String, String> single = new LinkedHashMap<>();
+            Map<String, Long> limits = new LinkedHashMap<>();
+            List<File> replay = new ArrayList<>();
+            List<String> hang = new ArrayList<>();
+            for (String line : options.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq).trim();
+                String value = line.substring(eq + 1).trim();
+                if (key.startsWith("limit.")) limits.put(key.substring(6), Long.parseLong(value));
+                else if (key.equals("replay")) replay.add(new File(value));
+                else if (key.equals("replayHang")) hang.add(value);
+                else single.put(key, value);
             }
-            deleteRecursively(root);
+            // No iOS sizing rule exists yet (KTD25 needs physical-iPhone benchmarks); the desktop rule must not
+            // apply here, so every limit is explicit and reported as overridden.
+            SizingReport sizing = SizingReport.Companion.resolve(limits, null);
+            if (sizing == null) {
+                System.err.println("[ios-worker] every limit must be configured: " + limits.keySet());
+                return 64;
+            }
+            String stateDir = single.get("stateDir");
+            if (stateDir == null) {
+                System.err.println("[ios-worker] stateDir is required");
+                return 64;
+            }
+            long deadlineMs = single.containsKey("nativeDeadlineMs")
+                    ? Long.parseLong(single.get("nativeDeadlineMs"))
+                    : sizing.getLimits().getOperationDeadlineMs();
+            File root = new File(stateDir);
+            root.mkdirs();
+            HostTransport transport = replay.isEmpty() ? HostTransport.Companion.getLIVE() : replayTransport(replay, Set.copyOf(hang));
+            WorkerOptions workerOptions = new WorkerOptions(
+                    sizing,
+                    transport,
+                    replay.isEmpty() ? "live" : "replay",
+                    root,
+                    !"false".equals(single.get("browser")),
+                    WorkerOptions.DEFAULT_USER_AGENT,
+                    new IosPlatform(deadlineMs));
+            try {
+                return new Worker(
+                        new ChannelInput(worker, token),
+                        new ChannelOutput(worker, token, IosNatives.STDOUT),
+                        workerOptions,
+                        JvmPackageRuntime.INSTANCE).run();
+            } finally {
+                if (transport instanceof AutoCloseable c) {
+                    try {
+                        c.close();
+                    } catch (Exception e) {
+                        System.err.println("[ios-worker] closing transport: " + e);
+                    }
+                }
+                deleteRecursively(root);
+            }
+        } finally {
+            if (System.err == err) System.setErr(DISCARD_STREAM);
+            if (System.out == err) System.setOut(DISCARD_STREAM);
         }
     }
 
@@ -138,9 +154,11 @@ public final class IosWorkerHost {
 
     private static final class ChannelInput extends InputStream {
         private final long worker;
+        private final long token;
 
-        ChannelInput(long worker) {
+        ChannelInput(long worker, long token) {
             this.worker = worker;
+            this.token = token;
         }
 
         @Override
@@ -153,22 +171,19 @@ public final class IosWorkerHost {
         @Override
         public int read(byte[] b, int off, int len) {
             if (len == 0) return 0;
-            return IosNatives.read(worker, b, off, len);
+            return IosNatives.read(worker, token, b, off, len);
         }
     }
 
     private static final class ChannelOutput extends OutputStream {
         private final long worker;
+        private final long token;
         private final int stream;
 
-        /** {@code worker} -1 means the current worker (process-global stderr). */
-        ChannelOutput(long worker, int stream) {
+        ChannelOutput(long worker, long token, int stream) {
             this.worker = worker;
+            this.token = token;
             this.stream = stream;
-        }
-
-        private long target() {
-            return worker >= 0 ? worker : stderrWorker;
         }
 
         @Override
@@ -178,7 +193,7 @@ public final class IosWorkerHost {
 
         @Override
         public void write(byte[] b, int off, int len) {
-            if (len > 0) IosNatives.write(target(), stream, b, off, len);
+            if (len > 0) IosNatives.write(worker, token, stream, b, off, len);
         }
     }
 }

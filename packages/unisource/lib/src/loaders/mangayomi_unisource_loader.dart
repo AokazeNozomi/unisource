@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
+import 'package:unisource/src/loaders/bounded_http.dart';
 import 'package:unisource/src/loaders/package_session_closer.dart';
 import 'package:unisource/src/loaders/trust_gate.dart';
 import 'package:unisource_runner/unisource_runner.dart';
@@ -22,13 +23,21 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
     void Function(String secret)? onSecret,
     UnisourceTrustGate trust = const AllowAllTrustGate(),
     this.itemTypes = const <MangayomiItemType>[MangayomiItemType.manga],
+    this.maxDownloadBytes = defaultMaxDownloadBytes,
+    this.downloadTimeout = defaultDownloadTimeout,
     super.cache,
     super.settingsFor,
     super.onSettings,
-  }) : _gate = gate {
+  }) : assert(maxDownloadBytes > 0, 'maxDownloadBytes must be positive'),
+       _gate = gate {
+    final boundedClient = BoundedHttpClient(
+      client,
+      maxBytes: maxDownloadBytes,
+      timeout: downloadTimeout,
+    );
     _rawProvider = MangayomiSourceProvider(
-      client: client,
-      siteClient: siteClient,
+      client: boundedClient,
+      siteClient: siteClient ?? client,
       cache: artifacts,
       browserPort: browserPort,
       interactionTimeout: interactionTimeout,
@@ -42,6 +51,8 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
 
   final http.Client client;
   final List<MangayomiItemType> itemTypes;
+  final int maxDownloadBytes;
+  final Duration downloadTimeout;
   final BackgroundGate? _gate;
   late final MangayomiSourceProvider _rawProvider;
   late final SourceProvider _openProvider;
@@ -70,6 +81,10 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
         uri = Uri.parse(url);
       } on FormatException catch (e) {
         onWarning?.call('Invalid Mangayomi catalog URL "$url": $e');
+        continue;
+      }
+      if (!isAllowedHttpUri(uri)) {
+        onWarning?.call('Disallowed Mangayomi catalog URL "$url": only http and https URLs with a host are allowed');
         continue;
       }
       for (final MangayomiItemType itemType in itemTypes) {
@@ -124,22 +139,29 @@ final class MangayomiUnisourceLoader extends UnisourceLoader {
       return SourceFailed<Uint8List>(CancelledFailure(cancel!.reason ?? 'cancelled'));
     }
     final MangayomiCatalogEntry? resolved = _resolveEntry(entry);
-    if (resolved != null) return _rawProvider.downloadSource(resolved);
-    final Object? rawUrl = entry.extra['sourceCodeUrl'];
-    if (rawUrl is! String || rawUrl.isEmpty) {
-      return SourceFailed<Uint8List>(
-        UnsupportedApiFailure('Mangayomi catalog entry "${entry.id}" is missing sourceCodeUrl'),
-      );
-    }
-    try {
-      final http.Response response = await client.get(Uri.parse(rawUrl));
-      if (response.statusCode != 200) {
-        return SourceFailed<Uint8List>(SourceErrorFailure('Download of $rawUrl failed: HTTP ${response.statusCode}'));
+    final Uri uri;
+    if (resolved != null) {
+      uri = resolved.sourceCodeUrl;
+    } else {
+      final Object? rawUrl = entry.extra['sourceCodeUrl'];
+      if (rawUrl is! String || rawUrl.isEmpty) {
+        return SourceFailed<Uint8List>(
+          UnsupportedApiFailure('Mangayomi catalog entry "${entry.id}" is missing sourceCodeUrl'),
+        );
       }
-      return SourceSuccess<Uint8List>(Uint8List.fromList(response.bodyBytes));
-    } on Exception catch (e) {
-      return SourceFailed<Uint8List>(SourceErrorFailure('Download of $rawUrl failed: $e'));
+      try {
+        uri = Uri.parse(rawUrl);
+      } on FormatException catch (e) {
+        return SourceFailed<Uint8List>(SourceErrorFailure('Invalid download URL "$rawUrl": $e'));
+      }
     }
+    return boundedHttpGet(
+      uri,
+      client: client,
+      maxBytes: maxDownloadBytes,
+      timeout: downloadTimeout,
+      cancel: cancel,
+    );
   }
 
   @override

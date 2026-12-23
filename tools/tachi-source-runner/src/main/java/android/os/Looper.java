@@ -51,6 +51,7 @@ public final class Looper {
                     loop();
                 }, "tachi-main");
                 t.setDaemon(true);
+                t.setContextClassLoader(new unisource.tachi.extensions.HostApiClassLoader(Looper.class.getClassLoader()));
                 created.thread = t;
                 main = created;
                 t.start();

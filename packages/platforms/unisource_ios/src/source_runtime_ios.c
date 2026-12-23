@@ -25,10 +25,15 @@
 #include <time.h>
 #include <os/log.h>
 #include <mach-o/dyld.h>
+#if !defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #define RUNTIME_STACK_BYTES (16u * 1024u * 1024u)
 #define WORKER_STACK_BYTES (8u * 1024u * 1024u)
 #define MAX_WORKER_QUEUE_BYTES (64u * 1024u * 1024u)
+#define MAX_FRAME_BYTES (16u * 1024u * 1024u)
 
 static _Atomic int32_t g_state = 0;
 static _Atomic(srt_event_callback) g_callback = NULL;
@@ -41,6 +46,7 @@ static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 // In-VM worker channels.
 typedef struct srt_worker {
   int64_t id;
+  uint64_t token;  // per-worker unguessable capability token (non-zero)
   char *options;
   pthread_mutex_t mu;
   pthread_cond_t cv;
@@ -221,12 +227,49 @@ static void emit_stream(int64_t worker, int32_t stream, const uint8_t *data, int
   cb(worker, stream, copy, length);
 }
 
-static jint JNICALL natives_read(JNIEnv *env, jclass cls, jlong worker, jbyteArray buffer, jint offset, jint length) {
+static bool generate_worker_token(uint64_t *out) {
+  uint64_t tok = 0;
+  for (int tries = 0; tries < 8 && tok == 0; tries++) {
+#if defined(__APPLE__)
+    arc4random_buf(&tok, sizeof tok);
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < sizeof tok) {
+      ssize_t n = read(fd, ((uint8_t *)&tok) + got, sizeof tok - got);
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        return false;
+      }
+      got += (size_t)n;
+    }
+    close(fd);
+#endif
+  }
+  if (tok == 0) return false;
+  *out = tok;
+  return true;
+}
+
+static jint JNICALL natives_read(JNIEnv *env, jclass cls, jlong worker, jlong token, jbyteArray buffer, jint offset,
+                                 jint length) {
   (void)cls;
-  if (buffer == NULL || offset < 0 || length < 0) return -1;
+  if (token == 0 || buffer == NULL || offset < 0 || length < 0) return -1;
+  jsize array_len = (*env)->GetArrayLength(env, buffer);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return -1;
+  }
+  if (offset > array_len || length > array_len - offset) return -1;
   if (length == 0) return 0;
   srt_worker *w = worker_get(worker);
   if (w == NULL) return -1;
+  if (w->token == 0 || w->token != (uint64_t)token) {
+    worker_put(w);
+    return -1;
+  }
   jint n = -1;
   pthread_mutex_lock(&w->mu);
   while (w->len == 0 && !w->closed) pthread_cond_wait(&w->cv, &w->mu);
@@ -246,15 +289,34 @@ static jint JNICALL natives_read(JNIEnv *env, jclass cls, jlong worker, jbyteArr
   return n;
 }
 
-static void JNICALL natives_write(JNIEnv *env, jclass cls, jlong worker, jint stream, jbyteArray buffer, jint offset,
-                                  jint length) {
+static void JNICALL natives_write(JNIEnv *env, jclass cls, jlong worker, jlong token, jint stream, jbyteArray buffer,
+                                  jint offset, jint length) {
   (void)cls;
-  if (length <= 0) return;
+  if (token == 0 || buffer == NULL) return;
+  if (stream != SRT_STREAM_STDOUT && stream != SRT_STREAM_STDERR) return;
+  if (offset < 0 || length <= 0 || (uint32_t)length > MAX_FRAME_BYTES) return;
+  jsize array_len = (*env)->GetArrayLength(env, buffer);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return;
+  }
+  if (offset > array_len || length > array_len - offset) return;
+  srt_worker *w = worker_get(worker);
+  if (w == NULL) return;
+  if (w->token == 0 || w->token != (uint64_t)token) {
+    worker_put(w);
+    return;
+  }
   uint8_t *tmp = malloc((size_t)length);
-  if (tmp == NULL) return;
+  if (tmp == NULL) {
+    worker_put(w);
+    return;
+  }
   (*env)->GetByteArrayRegion(env, buffer, offset, length, (jbyte *)tmp);
   if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
     free(tmp);
+    worker_put(w);
     return;
   }
   srt_stream_callback cb = atomic_load(&g_stream_callback);
@@ -263,14 +325,15 @@ static void JNICALL natives_write(JNIEnv *env, jclass cls, jlong worker, jint st
   } else {
     free(tmp);
   }
+  worker_put(w);
 }
 
 static void register_worker_natives(JNIEnv *env) {
   g_natives_cls = find_global_class(env, "unisource/tachi/ios/IosNatives");
   if (g_natives_cls == NULL) return;
   JNINativeMethod methods[] = {
-      {"read", "(J[BII)I", (void *)natives_read},
-      {"write", "(JI[BII)V", (void *)natives_write},
+      {"read", "(JJ[BII)I", (void *)natives_read},
+      {"write", "(JJI[BII)V", (void *)natives_write},
   };
   if ((*env)->RegisterNatives(env, g_natives_cls, methods, 2) != JNI_OK) {
     (*env)->ExceptionClear(env);
@@ -456,7 +519,7 @@ static void *worker_main(void *arg) {
   jint code = 70;
   if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, (void **)&env, &attach) == JNI_OK) {
     jclass cls = (*env)->FindClass(env, "unisource/tachi/ios/IosWorkerHost");
-    jmethodID run = cls == NULL ? NULL : (*env)->GetStaticMethodID(env, cls, "run", "(JLjava/lang/String;)I");
+    jmethodID run = cls == NULL ? NULL : (*env)->GetStaticMethodID(env, cls, "run", "(JJLjava/lang/String;)I");
     char *error = NULL;
     if (run == NULL) {
       error = take_exception(env);
@@ -467,7 +530,7 @@ static void *worker_main(void *arg) {
         if (error == NULL) error = dup_str("NewStringUTF failed");
         code = 70;
       } else {
-        code = (*env)->CallStaticIntMethod(env, cls, run, (jlong)w->id, opts);
+        code = (*env)->CallStaticIntMethod(env, cls, run, (jlong)w->id, (jlong)w->token, opts);
         error = take_exception(env);
         if (error != NULL) code = 70;
         (*env)->DeleteLocalRef(env, opts);
@@ -519,6 +582,10 @@ int32_t srt_worker_start(int64_t worker_id, const char *options) {
   if (g_natives_cls == NULL) return SRT_ERR_STATE;  // worker host not on the class path
   srt_worker *w = calloc(1, sizeof *w);
   if (w == NULL) return SRT_ERR_THREAD;
+  if (!generate_worker_token(&w->token)) {
+    free(w);
+    return SRT_ERR_THREAD;
+  }
   w->id = worker_id;
   w->options = dup_str(options);
   if (w->options == NULL) {

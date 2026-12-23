@@ -109,6 +109,34 @@ final Uint8List _importModule = Uint8List.fromList([
   0x0a, 0x6a, 0x0b,
 ]);
 
+/// WASM module with 1 page of memory (no max), exporting:
+/// - `memory`
+/// - `grow(delta: i32) -> i32` (`memory.grow`)
+/// - `size() -> i32` (`memory.size`)
+final Uint8List _memoryGrowModule = Uint8List.fromList([
+  // Header
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  // Type section: type 0 = (i32) -> (i32), type 1 = () -> (i32)
+  0x01, 0x0a, 0x02,
+  0x60, 0x01, 0x7f, 0x01, 0x7f,
+  0x60, 0x00, 0x01, 0x7f,
+  // Function section: func 0 -> type 0, func 1 -> type 1
+  0x03, 0x03, 0x02, 0x00, 0x01,
+  // Memory section: 1 memory, min=1 page, no max
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  // Export section: "memory" (mem 0), "grow" (func 0), "size" (func 1)
+  0x07, 0x18, 0x03,
+  0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  0x04, 0x67, 0x72, 0x6f, 0x77, 0x00, 0x00,
+  0x04, 0x73, 0x69, 0x7a, 0x65, 0x00, 0x01,
+  // Code section: 2 bodies
+  0x0a, 0x0d, 0x02,
+  // grow: local.get 0, memory.grow 0, end
+  0x06, 0x00, 0x20, 0x00, 0x40, 0x00, 0x0b,
+  // size: memory.size 0, end
+  0x04, 0x00, 0x3f, 0x00, 0x0b,
+]);
+
 void main() {
   group('Wasm3Runner', () {
     test('add(3, 4) returns 7', () async {
@@ -326,6 +354,88 @@ void main() {
       } finally {
         runner.dispose();
       }
+    });
+
+    test('linear memory growth past configured and default limits fails cleanly', () async {
+      // Custom 4-page (256 KiB) limit.
+      final Wasm3Runner runner = await Wasm3Runner.fromBytes(
+        _memoryGrowModule,
+        memoryLimit: 4 * 65536,
+      );
+      try {
+        check(runner.call('size', [])).equals(1);
+        check(runner.call('grow', [2])).equals(1);
+        check(runner.call('size', [])).equals(3);
+        check(runner.memorySize).equals(3 * 65536);
+
+        // Growing past 4 pages returns -1 and leaves memory unchanged.
+        check(runner.call('grow', [2])).equals(-1);
+        check(runner.call('size', [])).equals(3);
+        check(runner.memorySize).equals(3 * 65536);
+
+        // Overflowing delta also returns -1 cleanly.
+        check(runner.call('grow', [0x7fffffff])).equals(-1);
+        check(runner.call('size', [])).equals(3);
+      } finally {
+        runner.dispose();
+      }
+
+      // Default 64 MiB limit blocks unbounded 4 GiB growth.
+      final Wasm3Runner defaultRunner = await Wasm3Runner.fromBytes(_memoryGrowModule);
+      try {
+        check(defaultRunner.call('grow', [2000])).equals(-1);
+        check(defaultRunner.call('size', [])).equals(1);
+      } finally {
+        defaultRunner.dispose();
+      }
+
+      // Module whose initial memory exceeds memoryLimit fails cleanly on load.
+      await check(
+        Wasm3Runner.fromBytes(_memoryModule, memoryLimit: 32 * 1024),
+      ).throws<WasmRuntimeException>();
+    });
+
+    test('re-entrant dispose from a host import defers native free until unwind', () async {
+      late Wasm3Runner runner;
+      runner = await Wasm3Runner.fromBytes(
+        _importModule,
+        imports: {
+          'env': {
+            'get_value': () {
+              runner.dispose();
+              // Re-entrant calls after dispose must fail immediately.
+              check(() => runner.call('call_import', [])).throws<WasmRuntimeException>();
+              return 32;
+            },
+          },
+        },
+      );
+
+      // In-flight call unwinds safely without crashing/UAF.
+      check(runner.call('call_import', [])).equals(42);
+      // Native resources are now freed and subsequent calls fail.
+      check(() => runner.call('call_import', [])).throws<WasmRuntimeException>();
+      // Idempotent dispose after deferred release.
+      runner.dispose();
+    });
+
+    test('re-entrant dispose followed by host exception cleans up on unwind', () async {
+      late Wasm3Runner runner;
+      runner = await Wasm3Runner.fromBytes(
+        _importModule,
+        imports: {
+          'env': {
+            'get_value': () {
+              runner.dispose();
+              throw StateError('boom after dispose');
+            },
+          },
+        },
+      );
+
+      check(() => runner.call('call_import', [])).throws<WasmTrapException>();
+      check(() => runner.call('call_import', [])).throws<WasmRuntimeException>();
+      runner.dispose();
     });
   });
 }

@@ -83,7 +83,9 @@ fun main(args: Array<String>) {
     val code = try {
         val worker = Worker(System.`in`, frames, options)
         val bridge = worker.browser as? BrowserBridge
-        if (challengeMs != null && bridge != null) CloudflareInterceptor.challengeSolver = CloudflareSolver(bridge, challengeMs)
+        CloudflareInterceptor.sealChallengeSolver(
+            if (challengeMs != null && bridge != null) CloudflareSolver(bridge, challengeMs) else null,
+        )
         worker.run()
     } finally {
         (transport as? AutoCloseable)?.close()

@@ -21,18 +21,21 @@ final class JsConversionBudgetExceeded extends JsConversionException {
   final int limit;
 }
 
-/// Units left for one [QuickJsValueCodec.toDart] call; `null` limit = unbounded.
+/// Units left for one [QuickJsValueCodec.toDart] call.
 final class JsConversionBudget {
-  JsConversionBudget(this.limit) : _remaining = limit;
+  JsConversionBudget([int? limit]) : limit = limit ?? defaultMaxUnits, _remaining = limit ?? defaultMaxUnits;
 
-  final int? limit;
-  int? _remaining;
+  /// Default conversion budget when neither `maxUnits` nor
+  /// `JsRuntime.memoryLimit` is configured.
+  static const int defaultMaxUnits = 16 * 1024 * 1024;
+
+  final int limit;
+  int _remaining;
 
   void spend(int units) {
-    final int? left = _remaining;
-    if (left == null) return;
-    if (units > left) throw JsConversionBudgetExceeded(limit!);
-    _remaining = left - units;
+    if (units < 0) throw ArgumentError.value(units, 'units', 'must not be negative');
+    if (units > _remaining) throw JsConversionBudgetExceeded(limit);
+    _remaining -= units;
   }
 }
 
@@ -81,14 +84,18 @@ abstract final class QuickJsValueCodec {
   }
 
   /// Converts a [JsValue] to JSON-like Dart data within [maxDepth] and
-  /// [maxUnits] (defaults to `context.runtime.memoryLimit`).
+  /// [maxUnits] (defaults to `context.runtime.memoryLimit`, or
+  /// [JsConversionBudget.defaultMaxUnits] when no memory limit is set).
   static Object? toDart(
     JsContext context,
     JsValue value, {
     int maxDepth = 64,
     int? maxUnits,
   }) {
-    final int? limit = maxUnits ?? context.runtime.memoryLimit;
+    if (maxUnits != null && maxUnits < 0) {
+      throw ArgumentError.value(maxUnits, 'maxUnits', 'must not be negative');
+    }
+    final int limit = maxUnits ?? context.runtime.memoryLimit ?? JsConversionBudget.defaultMaxUnits;
     return convertNode(context, value, maxDepth, JsConversionBudget(limit));
   }
 
@@ -125,20 +132,30 @@ abstract final class QuickJsValueCodec {
             withDisposed(value.getIndex(i), (JsValue v) => convertNode(context, v, maxDepth - 1, budget)),
         ];
       case JsValueKind.error:
+        budget.spend(3);
+        final String? name = _readErrorField(value, 'name', budget);
+        final String? message = _readErrorField(value, 'message', budget);
+        final String? stack = _readErrorField(value, 'stack', budget);
         return <String, Object?>{
-          'name': withDisposed(value.getProperty('name'), stringOrNull),
-          'message': withDisposed(value.getProperty('message'), stringOrNull),
-          'stack': withDisposed(value.getProperty('stack'), stringOrNull),
+          'name': name,
+          'message': message,
+          'stack': stack,
         };
       case JsValueKind.object:
         final List<String> keys = withDisposed(
           context.objectKeys(value),
-          (JsValue k) => <String>[for (var i = 0; i < k.length; i++) withDisposed(k.getIndex(i), readString)],
+          (JsValue k) {
+            final int count = k.length;
+            budget.spend(count);
+            final result = <String>[];
+            for (var i = 0; i < count; i++) {
+              final String key = withDisposed(k.getIndex(i), readString);
+              budget.spend(key.length);
+              result.add(key);
+            }
+            return result;
+          },
         );
-        budget.spend(keys.length);
-        for (final key in keys) {
-          budget.spend(key.length);
-        }
         return <String, Object?>{
           for (final String key in keys)
             key: withDisposed(value.getProperty(key), (JsValue v) => convertNode(context, v, maxDepth - 1, budget)),
@@ -150,6 +167,12 @@ abstract final class QuickJsValueCodec {
           JsValueKind.other:
         throw JsConversionException('A JS ${value.kind.name} cannot be converted to Dart');
     }
+  }
+
+  static String? _readErrorField(JsValue error, String property, JsConversionBudget budget) {
+    final String? value = withDisposed(error.getProperty(property), stringOrNull);
+    if (value != null) budget.spend(value.length);
+    return value;
   }
 
   static String readString(JsValue v) => v.toDartString();

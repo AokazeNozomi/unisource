@@ -87,22 +87,39 @@ void main() {
 
     test('disposing one Jsoup instance does not invalidate another instance handles', () {
       final Document docA = jsoup.parse('<p id="keep">still-alive</p>', baseUri: 'https://a.example');
+      final Element createdA = jsoup.element('section')..text = 'owned-by-a';
+      final TextNode textA = jsoup.textNode('text-a');
       final other = Jsoup();
       final Document docB = other.parse('<p>temporary</p>');
       final Elements listB = docB.select('p');
+      final Element createdB = other.element('div')..text = 'owned-by-b';
       check(listB.length).equals(1);
+      check(createdB.text).equals('owned-by-b');
 
       other.dispose();
 
-      // Instance A remains intact.
+      // Instance A remains completely intact (documents, created elements, text nodes).
       check(docA.selectFirst('#keep')?.text).equals('still-alive');
       check(docA.html).contains('still-alive');
       check(docA.outerHtml).contains('still-alive');
+      check(createdA.text).equals('owned-by-a');
+      check(textA.text).equals('text-a');
 
-      // Freed Elements clamp length to 0 and do not crash baseUri.
+      // Freed handles from instance B are invalidated without clobbering A.
       check(listB.length).equals(0);
       check(listB.isEmpty).isTrue();
       check(listB.baseUri).equals('');
+      check(createdB.text).equals('');
+
+      // Creating a third instance after disposing B never collides with A's handles.
+      final third = Jsoup();
+      try {
+        final Document docC = third.parse('<p id="c">fresh</p>');
+        check(docC.selectFirst('#c')?.text).equals('fresh');
+        check(docA.selectFirst('#keep')?.text).equals('still-alive');
+      } finally {
+        third.dispose();
+      }
     });
   });
 }

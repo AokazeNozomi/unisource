@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
 class AndroidPackageRuntime(private val context: Context) : PackageRuntime {
     val staging = ArtifactStagingArea(context)
     val webViews = ServiceWebViews(context)
+    private val scope = AndroidPackageScope()
     private val staged = ConcurrentHashMap<PackageEnvironment, File>()
 
     /** Additive handshake fields set when the worker starts (debug network modes). */
@@ -52,7 +53,7 @@ class AndroidPackageRuntime(private val context: Context) : PackageRuntime {
     ) + webViews.isolationReport() + notes
 
     override fun attach(worker: Worker): WorkerBrowser {
-        PackageScope.stackResolver = AndroidPackageScope
+        PackageScope.stackResolver = scope
         return webViews
     }
 
@@ -76,12 +77,17 @@ class AndroidPackageRuntime(private val context: Context) : PackageRuntime {
             val manifest = ExtensionManifest.read(apk)
             val factories = ExtensionFactories.admit(manifest, path.name, environment)
             staging.requireLoadable(apk, artifact.sha256)
-            val loader = AndroidPackageClassLoader(apk, AndroidPackageRuntime::class.java.classLoader!!, environment)
-            AndroidPackageScope.register(loader)
+            val loader = AndroidPackageClassLoader(
+                apk,
+                AndroidPackageRuntime::class.java.classLoader!!,
+                environment,
+                onWebViewClassLoaded = { webViews.markWebViewTouched(it) },
+            )
+            scope.register(loader)
             val pkg = try {
                 ExtensionFactories.instantiate(manifest, factories, loader, environment)
             } catch (t: Throwable) {
-                AndroidPackageScope.unregister(environment)
+                scope.unregister(environment)
                 throw t
             }
             staged[environment] = apk
@@ -94,7 +100,7 @@ class AndroidPackageRuntime(private val context: Context) : PackageRuntime {
     }
 
     override fun packageClosed(environment: PackageEnvironment) {
-        AndroidPackageScope.unregister(environment)
+        scope.unregister(environment)
         staged.remove(environment)?.let(staging::release)
         webViews.packageClosed(environment)
     }

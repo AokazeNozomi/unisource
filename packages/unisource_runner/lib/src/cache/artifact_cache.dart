@@ -52,8 +52,17 @@ class ArtifactCache {
   final KeyedMutex _locks = KeyedMutex();
   final Random _random = Random.secure();
 
+  static final RegExp _sha256Pattern = RegExp(r'^[0-9a-f]{64}$');
+
+  static String _validateDigest(String digest) {
+    if (!_sha256Pattern.hasMatch(digest)) {
+      throw ArgumentError.value(digest, 'sha256', 'Expected 64 lowercase hexadecimal characters');
+    }
+    return digest;
+  }
+
   String _objectPath(ArtifactProfile profile, String digest) =>
-      p.join(root.path, 'objects', profile.key, '$digest.bin');
+      p.join(root.path, 'objects', profile.key, '${_validateDigest(digest)}.bin');
 
   /// Admits [bytes]: checks them against [binding]'s digest, runs [verifier],
   /// stages them privately, and returns a lease. An existing entry is re-hashed
@@ -64,6 +73,7 @@ class ArtifactCache {
     required ArtifactProfile profile,
     required ArtifactVerifier verifier,
   }) async {
+    _validateDigest(binding.sha256);
     final digest = sha256.convert(bytes).toString();
     if (digest != binding.sha256) {
       throw ArtifactIntegrityException('Artifact digest $digest does not match expected ${binding.sha256}');
