@@ -223,12 +223,18 @@ Future<Uri> _cargoBuild({
   final Map<String, String> env = {
     ...Platform.environment,
   };
+  final rustupDir = Directory.fromUri(cacheDir.resolve('rustup/'));
+  final customCargoHome = '${rustupDir.path}${Platform.pathSeparator}cargo';
+  if (cargoExe.startsWith(customCargoHome)) {
+    env['CARGO_HOME'] = customCargoHome;
+    env['RUSTUP_HOME'] = '${rustupDir.path}${Platform.pathSeparator}rustup';
+  }
 
   // For Android targets, set up NDK linker and ensure the Rust target is
   // installed (CI runners typically only have the host target).
   if (targetOS == OS.android) {
     _setupAndroidNdk(env, target, androidApiLevel ?? 21);
-    await _ensureRustTarget(cargoExe, target);
+    await _ensureRustTarget(cargoExe, target, env: env);
   }
 
   final String targetDir =
@@ -270,7 +276,7 @@ Future<Uri> _cargoBuild({
 }
 
 /// Ensure the given Rust target triple is installed via `rustup target add`.
-Future<void> _ensureRustTarget(String cargoExe, String target) async {
+Future<void> _ensureRustTarget(String cargoExe, String target, {Map<String, String>? env}) async {
   // Derive rustup path from cargo path (sibling binary in the same bin dir).
   final cargoFile = File(cargoExe);
   final String binDir = cargoFile.parent.path;
@@ -280,6 +286,7 @@ Future<void> _ensureRustTarget(String cargoExe, String target) async {
   final ProcessResult result = await Process.run(
     exe,
     ['target', 'add', target],
+    environment: env,
     runInShell: true,
   );
   if (result.exitCode != 0) {
@@ -331,12 +338,34 @@ String? _findNdkInSdk(Map<String, String> env) {
   final ndkDir = Directory('$sdkRoot${Platform.pathSeparator}ndk');
   if (!ndkDir.existsSync()) return null;
 
-  // Each subdirectory is a version like "27.0.12077973".
-  final List<String> versions = ndkDir.listSync().whereType<Directory>().map((d) => d.path).toList()..sort();
+  // Each subdirectory is a version like "27.0.12077973"; sort numerically by
+  // version segments so "27.x" beats "9.x".
+  final List<Directory> dirs = ndkDir.listSync().whereType<Directory>().toList()
+    ..sort((Directory a, Directory b) => _compareVersionStrings(_basename(a.path), _basename(b.path)));
 
-  if (versions.isEmpty) return null;
+  if (dirs.isEmpty) return null;
 
-  final String found = versions.last;
+  final String found = dirs.last.path;
   print('scraper: auto-discovered NDK at $found');
   return found;
+}
+
+String _basename(String path) {
+  final List<String> parts = path.split(RegExp(r'[/\\]')).where((String s) => s.isNotEmpty).toList();
+  return parts.isEmpty ? path : parts.last;
+}
+
+int _compareVersionStrings(String a, String b) {
+  final List<String> pa = a.split('.');
+  final List<String> pb = b.split('.');
+  final int len = pa.length > pb.length ? pa.length : pb.length;
+  for (var i = 0; i < len; i++) {
+    final String sa = i < pa.length ? pa[i] : '0';
+    final String sb = i < pb.length ? pb[i] : '0';
+    final int? na = int.tryParse(sa);
+    final int? nb = int.tryParse(sb);
+    final int cmp = (na != null && nb != null) ? na.compareTo(nb) : sa.compareTo(sb);
+    if (cmp != 0) return cmp;
+  }
+  return 0;
 }

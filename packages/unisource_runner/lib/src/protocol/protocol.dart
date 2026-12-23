@@ -17,26 +17,7 @@ import 'package:unisource_runner/src/protocol/proto/worker_rpc.pb.dart' as pb;
 
 export 'package:unisource_api/unisource_api.dart' show protocolMaxFrameBytes;
 
-export 'package:unisource_runner/src/protocol/proto/worker_rpc.pb.dart'
-    show
-        HostBrowserCookiesResponse,
-        HostBrowserEvaluateRequest,
-        HostBrowserEvaluateResponse,
-        HostBrowserGetCookiesRequest,
-        HostBrowserLoadDataRequest,
-        HostBrowserLoadRequest,
-        HostBrowserMessageEvent,
-        HostBrowserOpenRequest,
-        HostBrowserOpenResponse,
-        HostBrowserPageResponse,
-        HostBrowserSessionRequest,
-        HostBrowserSetCookieRequest,
-        HostBrowserSetMessageHandlerRequest,
-        HostBrowserSetUserAgentRequest,
-        HostBrowserShowResponse,
-        InteractionEndedEvent,
-        InteractionStartedEvent,
-        RpcError;
+export 'package:unisource_runner/src/protocol/proto/worker_rpc.pb.dart' show RpcError;
 export 'package:unisource_runner/src/protocol/protocol_payloads.dart';
 
 /// Protocol version spoken by this supervisor: the envelope's `version`.

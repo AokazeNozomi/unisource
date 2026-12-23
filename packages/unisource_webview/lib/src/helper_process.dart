@@ -5,8 +5,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:meta/meta.dart';
-import 'package:unisource_runner/unisource_runner.dart'
-    show RedactingLineSink, Redactor, defaultEnvironmentAllowlist, scrubbedEnvironment;
+import 'package:unisource_api/unisource_api.dart'
+    show RedactingLineSink, Redactor, defaultEnvironmentAllowlist, scrubEnvironmentMap;
 
 /// Maximum encoded frame size in either direction (KTD4); the helper uses the
 /// same bound.
@@ -45,9 +45,10 @@ const List<String> helperEnvironmentAllowlist = <String>[
 
 /// The helper's scrubbed environment: the workers' allowlist plus
 /// [helperEnvironmentAllowlist].
-Map<String, String> helperEnvironment({Map<String, String>? parent}) => scrubbedEnvironment(
+Map<String, String> helperEnvironment({Map<String, String>? parent}) => scrubEnvironmentMap(
+  parent: parent ?? Platform.environment,
   allow: <String>[...defaultEnvironmentAllowlist, ...helperEnvironmentAllowlist],
-  parent: parent,
+  caseInsensitive: Platform.isWindows,
 );
 
 /// Helper protocol version this client speaks.

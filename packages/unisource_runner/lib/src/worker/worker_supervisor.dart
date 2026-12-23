@@ -9,10 +9,10 @@ import 'dart:typed_data';
 
 import 'package:unisource_api/unisource_api.dart';
 import 'package:unisource_runner/src/cache/artifact_cache.dart';
-import 'package:unisource_runner/src/protocol/proto/worker_rpc.pb.dart' as pb;
 import 'package:unisource_runner/src/protocol/protocol.dart';
 import 'package:unisource_runner/src/worker/worker_artifact_manager.dart';
 import 'package:unisource_runner/src/worker/worker_call.dart';
+import 'package:unisource_runner/src/worker/worker_call_scheduler.dart';
 import 'package:unisource_runner/src/worker/worker_process.dart';
 import 'package:unisource_runner/src/worker/worker_process_transport.dart';
 import 'package:unisource_runner/src/worker/worker_reverse_dispatcher.dart';
@@ -101,7 +101,6 @@ class WorkerSupervisor {
 
   WorkerState _state = WorkerState.idle;
   int _generation = 0;
-  int _counter = 0;
   Future<SourceOutcome<HandshakeResponse>>? _startFuture;
   HandshakeResponse? _handshake;
   int _fencedThrough = 0;
@@ -118,8 +117,15 @@ class WorkerSupervisor {
     onRawLog: _onLog,
     onRedactedLog: _log,
   );
-  final Map<String, WorkerCall> _inFlight = <String, WorkerCall>{};
-  final PackageCallQueue _queue = PackageCallQueue();
+  late final WorkerCallScheduler _scheduler = WorkerCallScheduler(
+    currentGeneration: () => _generation,
+    isReady: () => _state == WorkerState.ready,
+    limits: () => _limits,
+    sendFrame: _send,
+    redact: _redacted,
+    scheduleRestart: _scheduleRestart,
+    addEvent: _events.add,
+  );
   late final WorkerArtifactManager _artifacts = WorkerArtifactManager(
     workerLabel: spec.label,
     redactor: redactor,
@@ -165,7 +171,7 @@ class WorkerSupervisor {
       return result;
     }
     _state = WorkerState.ready;
-    _pump();
+    _scheduler.pump();
     return result;
   }
 
@@ -323,23 +329,16 @@ class WorkerSupervisor {
   }) {
     final SourceFailure? failure = _unavailable();
     if (failure != null) return Future<SourceOutcome<Uint8List>>.value(SourceFailed(failure));
-    final c = WorkerCall(
+    final WorkerCall c = _scheduler.enqueueCall(
       packageId: packageId,
       op: op,
       payload: payload,
-      deadline: deadline,
-      cancel: cancel ?? CancellationToken.none,
+      cancel: cancel,
       coalesceKey: coalesceKey,
+      deadline: deadline,
     );
-    if (coalesceKey != null) _supersede(packageId, coalesceKey);
-    _queue.enqueue(packageId, c);
-    if (c.cancel.isCancelled) {
-      _onCancel(c);
-    } else {
-      c.bindCancellation(() => _onCancel(c));
-    }
     if (_state == WorkerState.idle) unawaited(start());
-    _pump();
+    _scheduler.pump();
     return c.completer.future;
   }
 
@@ -350,7 +349,7 @@ class WorkerSupervisor {
     _send(
       ProtocolFrame(
         type: FrameType.event,
-        id: 'e$generation-${++_counter}',
+        id: _scheduler.nextEventId(generation),
         generation: generation,
         op: op,
         payload: payload,
@@ -362,66 +361,6 @@ class WorkerSupervisor {
     if (_closing || _state == WorkerState.closed) return const RuntimeUnavailableFailure('Runtime closed');
     if (_state == WorkerState.failed) return _failure ?? const RuntimeUnavailableFailure('Runtime failed');
     return null;
-  }
-
-  void _supersede(String packageId, String key) {
-    const superseded = SourceFailed<Uint8List>(CancelledFailure('Superseded by a newer request'));
-    _queue.supersedeQueued(packageId, key, superseded);
-    for (final WorkerCall c in _inFlight.values) {
-      if (c.packageId == packageId && c.coalesceKey == key && !c.abandoned) {
-        c
-          ..abandoned = true
-          ..answer(superseded);
-      }
-    }
-  }
-
-  void _onCancel(WorkerCall c) {
-    if (c.isAnswered) return;
-    final String reason = c.cancel.reason ?? 'cancelled';
-    if (c.requestId == null) {
-      _queue.remove(c);
-      c.answer(SourceFailed<Uint8List>(CancelledFailure(reason)));
-      return;
-    }
-    c
-      ..abandoned = true
-      ..answer(SourceFailed<Uint8List>(CancelledFailure(reason)));
-    _sendCancel(c);
-  }
-
-  void _pump() {
-    if (_state != WorkerState.ready) return;
-    while (_queue.busyCount < _limits!.maxConcurrentPackages) {
-      final WorkerCall? next = _queue.nextReady();
-      if (next == null) return;
-      _dispatch(next);
-    }
-  }
-
-  void _dispatch(WorkerCall c) {
-    final id = '$_generation-${++_counter}';
-    c.requestId = id;
-    _inFlight[id] = c;
-    if (!c.control && c.packageId != null) _queue.markBusy(c.packageId!);
-    final frame = ProtocolFrame(
-      type: FrameType.request,
-      id: id,
-      generation: _generation,
-      op: c.op,
-      packageId: c.packageId,
-      payload: c.payload,
-    );
-    try {
-      _send(frame);
-    } on ProtocolException catch (e) {
-      _inFlight.remove(id);
-      _queue.markIdle(c.packageId);
-      c.answer(SourceFailed<Uint8List>(ProtocolViolationFailure('Request not sent: ${e.message}')));
-      scheduleMicrotask(_pump);
-      return;
-    }
-    c.startDeadline(c.deadline ?? _limits!.operationDeadline, () => _onDeadline(c));
   }
 
   Future<SourceOutcome<R>> _sendControl<R extends ProtocolPayload>(
@@ -437,40 +376,11 @@ class WorkerSupervisor {
       cancel: CancellationToken.none,
       control: true,
     );
-    _dispatch(c);
+    _scheduler.dispatch(c);
     return _decode(request.operation.wire, await c.completer.future, request.decodeResponse);
   }
 
   void _send(ProtocolFrame frame) => _transport.sendFrame(frame);
-
-  void _sendCancel(WorkerCall c) {
-    final String? id = c.requestId;
-    if (id == null) return;
-    try {
-      _send(ProtocolFrame(type: FrameType.cancel, id: id, generation: _generation));
-    } on Object {
-      // Best effort; the deadline still escalates.
-    }
-  }
-
-  void _onDeadline(WorkerCall c) {
-    if (c.requestId == null || !_inFlight.containsKey(c.requestId)) return;
-    if (c.control) {
-      _inFlight.remove(c.requestId);
-      c.answer(SourceFailed<Uint8List>(TimeoutFailure('${c.op} exceeded its deadline')));
-      return;
-    }
-    c.timedOut = true;
-    for (final CancellationSource r in c.reverseCancels) {
-      r.cancel('operation deadline exceeded');
-    }
-    _sendCancel(c);
-    c.graceTimer = Timer(_limits!.cancelGrace, () {
-      if (_inFlight.containsKey(c.requestId)) {
-        _scheduleRestart('${c.op} for ${c.packageId} did not settle after cooperative cancel', timedOut: c);
-      }
-    });
-  }
 
   // ---------------------------------------------------------------------------
   // Process lifecycle
@@ -548,14 +458,14 @@ class WorkerSupervisor {
     }
     switch (frame.type) {
       case FrameType.response:
-        final WorkerCall? c = _inFlight.remove(frame.id);
+        final WorkerCall? c = _scheduler.takeInFlight(frame.id);
         if (c == null) {
           unawaited(_fail(ProtocolViolationFailure('Reply for unknown request ${frame.id}')));
           return;
         }
-        _settle(c, frame);
+        _scheduler.settle(c, frame);
       case FrameType.reverseRequest:
-        final WorkerCall? origin = _inFlight[frame.originId];
+        final WorkerCall? origin = _scheduler.inFlight(frame.originId);
         if (origin == null || frame.op == null || !frame.op!.startsWith('host.')) {
           unawaited(
             _fail(ProtocolViolationFailure('Orphaned reverse request ${frame.id} (originating ${frame.originId})')),
@@ -568,21 +478,6 @@ class WorkerSupervisor {
     }
   }
 
-  void _settle(WorkerCall c, ProtocolFrame frame) {
-    c.stopTimers();
-    if (!c.control) _queue.markIdle(c.packageId);
-    final pb.RpcError? error = frame.error;
-    final SourceOutcome<Uint8List> outcome = error == null
-        ? SourceSuccess<Uint8List>(frame.ok ?? emptyProtoBytes)
-        : SourceFailed<Uint8List>(_redacted(failureFromRpcError(error)));
-    if (c.timedOut) {
-      c.answer(SourceFailed<Uint8List>(TimeoutFailure('${c.op} exceeded its deadline')));
-    } else {
-      c.answer(outcome);
-    }
-    _pump();
-  }
-
   late final WorkerReverseDispatcher _reverse = WorkerReverseDispatcher(
     onReverseRequest: onReverseRequest,
     currentGeneration: () => _generation,
@@ -591,7 +486,7 @@ class WorkerSupervisor {
     limits: () => _limits,
     sendFrame: _send,
     sendEvent: sendEvent,
-    onDeadline: _onDeadline,
+    onDeadline: _scheduler.onDeadline,
   );
 
   Future<void> _handleReverse(ProtocolFrame frame, WorkerCall origin) => _reverse.handle(frame, origin);
@@ -603,20 +498,11 @@ class WorkerSupervisor {
         _scheduleRestart('${spec.label} worker exited unexpectedly with code $code');
       case WorkerState.starting || WorkerState.restarting:
         _transport.detach();
-        _failInFlight(RuntimeUnavailableFailure('${spec.label} worker exited with code $code during startup'));
+        _scheduler.failInFlight(
+          RuntimeUnavailableFailure('${spec.label} worker exited with code $code during startup'),
+        );
       case WorkerState.idle || WorkerState.failed || WorkerState.closed:
         break;
-    }
-  }
-
-  void _failInFlight(SourceFailure failure) {
-    final List<WorkerCall> calls = _inFlight.values.toList();
-    _inFlight.clear();
-    _queue.clearBusy();
-    for (final c in calls) {
-      c
-        ..stopTimers()
-        ..answer(SourceFailed<Uint8List>(failure));
     }
   }
 
@@ -635,9 +521,7 @@ class WorkerSupervisor {
     }
     _state = WorkerState.restarting;
     final WorkerProcess? old = _transport.detach();
-    final List<WorkerCall> interrupted = _inFlight.values.toList();
-    _inFlight.clear();
-    _queue.clearBusy();
+    final List<WorkerCall> interrupted = _scheduler.takeAllInFlight();
     _generation++;
     if (old != null) await _transport.kill(old);
     if (!_closing) await _fence(_generation);
@@ -656,32 +540,10 @@ class WorkerSupervisor {
       return;
     }
 
-    final requeued = <String>[];
-    final failed = <String>[];
-    for (final WorkerCall c in interrupted.reversed) {
-      c.stopTimers();
-      if (identical(c, timedOut)) {
-        c.answer(SourceFailed<Uint8List>(TimeoutFailure('${c.op} exceeded its deadline; worker restarted')));
-      } else if (c.abandoned || c.isAnswered) {
-        continue;
-      } else if (c.control) {
-        c.answer(const SourceFailed<Uint8List>(WorkerRestartedFailure('Worker restarted')));
-      } else if (c.requeues == 0) {
-        c
-          ..requeues = 1
-          ..resetForRequeue();
-        _queue.requeueFront(c.packageId!, c);
-        requeued.add(c.packageId!);
-        _events.add(OperationRequeuedEvent(_generation, c.packageId!, c.op));
-      } else {
-        c.answer(
-          SourceFailed<Uint8List>(
-            WorkerRestartedFailure('${c.op} for ${c.packageId} was interrupted by a second worker restart'),
-          ),
-        );
-        failed.add(c.packageId!);
-      }
-    }
+    final (:List<String> requeued, :List<String> failed) = _scheduler.requeueAfterRestart(
+      interrupted,
+      timedOut: timedOut,
+    );
 
     final SourceOutcome<HandshakeResponse> started = await _spawn();
     if (_closing) return;
@@ -691,13 +553,27 @@ class WorkerSupervisor {
     }
     final reloadFailures = <String>[];
     for (final WorkerPackage package in _artifacts.snapshot()) {
+      if (_transport.process == null) {
+        await _fail(
+          RuntimeUnavailableFailure('${spec.label} worker exited during reload after restart'),
+        );
+        return;
+      }
       final SourceOutcome<PackageLoadResponse> loaded = await _reload(package);
+      if (_closing || _state != WorkerState.restarting) return;
+      if (_transport.process == null) {
+        await _fail(
+          loaded is SourceFailed<PackageLoadResponse>
+              ? loaded.failure
+              : RuntimeUnavailableFailure('${spec.label} worker exited while reloading ${package.packageId}'),
+        );
+        return;
+      }
       if (loaded is SourceFailed<PackageLoadResponse>) {
         reloadFailures.add(package.packageId);
         _artifacts.remove(package.packageId);
-        _queue.drainPackage(package.packageId, SourceFailed<Uint8List>(loaded.failure));
+        _scheduler.drainPackage(package.packageId, SourceFailed<Uint8List>(loaded.failure));
       }
-      if (_closing || _state != WorkerState.restarting) return;
     }
     _events.add(
       WorkerRestartedEvent(
@@ -710,7 +586,7 @@ class WorkerSupervisor {
     );
     _log('[${spec.label}] worker restarted (generation $_generation): $reason');
     _state = WorkerState.ready;
-    _pump();
+    _scheduler.pump();
   }
 
   /// Reloads [package] from its verified artifact with its current settings.
@@ -753,8 +629,8 @@ class WorkerSupervisor {
     _events.add(WorkerFailedEvent(_generation, failure));
     if (!_closing) _log('[${spec.label}] worker session failed: $failure');
     final WorkerProcess? process = _transport.detach();
-    _failInFlight(failure);
-    _queue.drainAll(SourceFailed<Uint8List>(failure));
+    _scheduler.failInFlight(failure);
+    _scheduler.drainAll(SourceFailed<Uint8List>(failure));
     _artifacts.clear();
     if (process != null) await _transport.kill(process);
     await _fence(_generation + 1);
@@ -769,7 +645,7 @@ class WorkerSupervisor {
   Future<void> _closeInternal() async {
     _closing = true;
     const closedFailure = CancelledFailure('Runtime closed');
-    _queue.drainAll(const SourceFailed<Uint8List>(closedFailure));
+    _scheduler.drainAll(const SourceFailed<Uint8List>(closedFailure));
     final WorkerProcess? process = _transport.process;
     if (process != null && _state == WorkerState.ready) {
       const request = ShutdownRequest();
@@ -782,7 +658,7 @@ class WorkerSupervisor {
         control: true,
       );
       final watch = Stopwatch()..start();
-      _dispatch(c);
+      _scheduler.dispatch(c);
       await Future.any(<Future<void>>[c.completer.future, process.exitCode]);
       final Duration remaining = _limits!.shutdownGrace - watch.elapsed;
       if (remaining > Duration.zero) {
@@ -790,7 +666,7 @@ class WorkerSupervisor {
       }
     }
     _transport.detach();
-    _failInFlight(closedFailure);
+    _scheduler.failInFlight(closedFailure);
     final Future<WorkerProcess>? launching = _transport.launching;
     if (launching != null) {
       try {

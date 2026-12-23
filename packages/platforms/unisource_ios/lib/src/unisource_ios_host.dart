@@ -1,14 +1,15 @@
 import 'dart:io';
 
 import 'package:aidoku_plugin_loader/source_adapter.dart' show AidokuSourceProvider;
+import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState;
 import 'package:path/path.dart' as p;
 import 'package:tachi_plugin_loader/tachi_plugin_loader.dart';
+import 'package:unisource_host_support/in_app_webview.dart';
+import 'package:unisource_host_support/io.dart';
+import 'package:unisource_host_support/io_host_helpers.dart';
 import 'package:unisource_ios/src/aidoku_backend.dart';
 import 'package:unisource_ios/src/ios_jvm_runtime.dart';
 import 'package:unisource_ios/src/tachi_backend.dart';
-import 'package:unisource_platform_interface/in_app_webview.dart';
-import 'package:unisource_platform_interface/io.dart';
-import 'package:unisource_platform_interface/io_host_helpers.dart';
 import 'package:unisource_platform_interface/unisource_platform_interface.dart';
 import 'package:unisource_runner/unisource_runner.dart';
 
@@ -17,18 +18,30 @@ Future<SourceOutcome<SourceRuntimeHost>> startIosSourceRuntimeHost(
   SourceRuntimeHostConfig config,
 ) => withPreparedHostResources<SourceRuntimeHost>(config, (PreparedHostResources resources) async {
   final gate = BackgroundGate();
+  AppLifecycleListener? gateLifecycle;
+  void bindGateToAppLifecycle() {
+    gateLifecycle ??= AppLifecycleListener(
+      onStateChange: (AppLifecycleState state) => switch (state) {
+        AppLifecycleState.hidden || AppLifecycleState.paused => gate.setBackgrounded(true),
+        AppLifecycleState.resumed => gate.setBackgrounded(false),
+        AppLifecycleState.inactive || AppLifecycleState.detached => null,
+      },
+    );
+  }
+
   final SourceOutcome<IosAidokuBackend> aidokuBackend = IosAidokuBackend.register(
     AidokuSourceProvider(httpClient: config.aidokuSiteClient),
+    gate: gate,
   );
   final InAppWebViewBrowserPort browser = await createMobileBrowserPort(config, log: resources.log);
   if (config.bindBrowserToAppLifecycle) {
-    aidokuBackend.valueOrNull?.bindToAppLifecycle();
+    bindGateToAppLifecycle();
     browser.bindToAppLifecycle();
   }
 
   final SourceOutcome<SourceProvider> aidoku = switch (aidokuBackend) {
     SourceSuccess<IosAidokuBackend>(:final IosAidokuBackend value) => SourceSuccess<SourceProvider>(
-      gate.provider(value.provider),
+      value.provider,
     ),
     SourceFailed<IosAidokuBackend>(:final SourceFailure failure) => SourceFailed<SourceProvider>(failure),
   };
@@ -100,6 +113,8 @@ Future<SourceOutcome<SourceRuntimeHost>> startIosSourceRuntimeHost(
   return SourceSuccess<SourceRuntimeHost>(
     SourceRuntimeHost.create(
       onClose: () async {
+        gateLifecycle?.dispose();
+        gateLifecycle = null;
         aidokuBackend.valueOrNull?.dispose();
         await browser.dispose();
         resources.closeIfOwned();
@@ -109,11 +124,11 @@ Future<SourceOutcome<SourceRuntimeHost>> startIosSourceRuntimeHost(
       mangayomiProbe: () => null,
       tachiProbe: () => jvm.failureOrNull,
       onSetBackgrounded: (bool backgrounded) {
-        aidokuBackend.valueOrNull?.setBackgrounded(backgrounded);
+        gate.setBackgrounded(backgrounded);
         browser.setBackgrounded(backgrounded);
       },
       onBindToAppLifecycle: () {
-        aidokuBackend.valueOrNull?.bindToAppLifecycle();
+        bindGateToAppLifecycle();
         browser.bindToAppLifecycle();
       },
       platform: SourceRuntimePlatform.ios,

@@ -1,6 +1,6 @@
 import 'package:checks/checks.dart';
 import 'package:test/scaffolding.dart';
-import 'package:unisource_runner/unisource_runner.dart';
+import 'package:unisource_api/unisource_api.dart';
 import 'package:unisource_test/unisource_test.dart';
 
 void main() {

@@ -106,7 +106,7 @@ abstract final class MangayomiDateParser {
     for (final loc in localesToTry) {
       try {
         final df = loc == null ? DateFormat(pattern) : DateFormat(pattern, loc);
-        return df.parseLoose(input, true);
+        return df.parseStrict(input, true);
       } on Object {
         // Try next locale/pattern.
       }

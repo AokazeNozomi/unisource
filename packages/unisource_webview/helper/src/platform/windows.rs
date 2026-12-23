@@ -212,29 +212,20 @@ fn make_response(
 
 const MAX_OFFLINE_BLOCKED: usize = 128;
 
-thread_local! {
-  /// Main-document URLs answered with the offline block response: a main
-  /// document among them is a failed navigation even though WebView2 sees an
-  /// HTTP status. Bounded so blocked navigations that never complete cannot
-  /// grow memory without limit.
-  static OFFLINE_BLOCKED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
-}
-
 fn blocked(
   env: &ICoreWebView2Environment,
+  offline_blocked: &RefCell<std::collections::HashSet<String>>,
   url: &str,
   is_document: bool,
 ) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
   eprintln!("[helper] offline: blocked {url}");
   if is_document {
     let key = normalize_url_for_match(url);
-    OFFLINE_BLOCKED.with(|b| {
-      let mut set = b.borrow_mut();
-      if set.len() >= MAX_OFFLINE_BLOCKED {
-        set.clear();
-      }
-      set.insert(key);
-    });
+    let mut set = offline_blocked.borrow_mut();
+    if set.len() >= MAX_OFFLINE_BLOCKED {
+      set.clear();
+    }
+    set.insert(key);
   }
   make_response(
     env,
@@ -249,6 +240,7 @@ pub fn install(webview: &WebView, shared: Rc<RefCell<Shared>>, proxy: EventLoopP
   let core = webview.webview();
   let env = webview.environment();
   let sid = shared.borrow().id.clone();
+  let offline_blocked = Rc::new(RefCell::new(std::collections::HashSet::<String>::new()));
   let e = |e: windows::core::Error| e.to_string();
   let mut token = 0i64;
   unsafe {
@@ -280,7 +272,7 @@ pub fn install(webview: &WebView, shared: Rc<RefCell<Shared>>, proxy: EventLoopP
       )
       .map_err(e)?;
 
-    let (p, s, sh) = (proxy.clone(), sid.clone(), shared.clone());
+    let (p, s, sh, ob) = (proxy.clone(), sid.clone(), shared.clone(), offline_blocked.clone());
     core
       .add_NavigationCompleted(
         &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
@@ -321,7 +313,7 @@ pub fn install(webview: &WebView, shared: Rc<RefCell<Shared>>, proxy: EventLoopP
           // with WebErrorStatus UNKNOWN; the document still loaded, so a
           // received HTTP status counts as a completed load (same as WebKit).
           let norm_url = normalize_url_for_match(&url);
-          let was_blocked = OFFLINE_BLOCKED.with(|b| b.borrow_mut().remove(&norm_url));
+          let was_blocked = ob.borrow_mut().remove(&norm_url);
           sh.borrow_mut().load_chain.clear();
           let loaded = !was_blocked && (ok.as_bool() || status.is_some());
           let _ = p.send_event(UserEvent::NavFinished {
@@ -397,7 +389,7 @@ pub fn install(webview: &WebView, shared: Rc<RefCell<Shared>>, proxy: EventLoopP
         )
         .map_err(e)?;
     }
-    let (sh, env2) = (shared.clone(), env.clone());
+    let (sh, env2, ob) = (shared.clone(), env.clone(), offline_blocked);
     core
       .add_WebResourceRequested(
         &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -423,7 +415,7 @@ pub fn install(webview: &WebView, shared: Rc<RefCell<Shared>>, proxy: EventLoopP
             return Ok(());
           }
           if offline && !policy::is_loopback(&url) && url != "about:blank" {
-            args.SetResponse(&blocked(&env2, &url, is_document)?)?;
+            args.SetResponse(&blocked(&env2, &ob, &url, is_document)?)?;
           }
           Ok(())
         })),

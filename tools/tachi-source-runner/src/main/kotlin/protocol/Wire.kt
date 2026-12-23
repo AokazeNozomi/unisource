@@ -197,6 +197,9 @@ data class Frame(
             if (frame.t == FrameType.UNSPECIFIED || frame.id.isEmpty()) {
                 throw ProtocolViolation("frame is missing type or id")
             }
+            if ((frame.t == FrameType.RES || frame.t == FrameType.RRES) && frame.ok == null && frame.err == null) {
+                return frame.copy(ok = Wire.EMPTY_BYTES)
+            }
             return frame
         }
     }

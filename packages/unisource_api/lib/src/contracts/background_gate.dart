@@ -95,7 +95,13 @@ final class BackgroundGate {
 
   /// Unwraps a gated session back to its underlying [SourceSession] (or
   /// returns [session] unchanged if not wrapped by a [BackgroundGate]).
-  static SourceSession unwrapSession(SourceSession session) => session is _GatedSession ? session._inner : session;
+  static SourceSession unwrapSession(SourceSession session) {
+    var current = session;
+    while (current is _GatedSession) {
+      current = current._inner;
+    }
+    return current;
+  }
 }
 
 final class _GatedProvider implements SourceProvider {

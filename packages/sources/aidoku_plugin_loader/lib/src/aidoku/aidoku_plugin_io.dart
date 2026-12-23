@@ -1,15 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:aidoku_plugin_loader/src/aidoku/_aidoku_decode.dart';
-import 'package:aidoku_plugin_loader/src/aidoku/aidoku_isolate_exited_exception.dart';
+import 'package:aidoku_plugin_loader/src/aidoku/aidoku_host_bridge.dart';
 import 'package:aidoku_plugin_loader/src/aidoku/aidoku_plugin_base.dart';
-import 'package:aidoku_plugin_loader/src/aidoku/aidoku_user_agent.dart';
 import 'package:aidoku_plugin_loader/src/aidoku/aix_parser.dart';
-import 'package:aidoku_plugin_loader/src/aidoku/libs/host_store.dart';
 import 'package:aidoku_plugin_loader/src/models/chapter.dart';
 import 'package:aidoku_plugin_loader/src/models/filter.dart';
 import 'package:aidoku_plugin_loader/src/models/filter_info.dart';
@@ -38,47 +35,41 @@ final class AidokuPlugin extends AidokuPluginBase {
     required super.sourceInfo,
     required super.settings,
     required super.filterDefinitions,
-    required this._httpClient,
+    required http.Client httpClient,
     required this._exit,
-    this._onLog,
-  });
+    void Function(String line)? onLog,
+  }) {
+    _bridge = AidokuAsyncBridge(
+      semaphore: _semaphore,
+      sharedState: _sharedState,
+      httpClient: httpClient,
+      onPartialResult: emitPartialResult,
+      onLog: onLog,
+    );
+  }
 
   final Isolate _isolate;
   final SendPort _wasmCmdPort;
   final ReceivePort _asyncPort;
   final WasmSemaphore _semaphore;
   final WasmSharedState _sharedState;
-  final void Function(String line)? _onLog;
+  late final AidokuAsyncBridge _bridge;
   bool _disposed = false;
-  final Completer<void> _disposeCompleter = Completer<void>();
-  final Set<Timer> _activeTimers = <Timer>{};
-  final Set<void Function()> _pendingWakeups = <void Function()>{};
 
-  static const int _maxHttpResponseBytes = 32 * 1024 * 1024;
-  static const int _maxSleepSeconds = 30;
   static const Duration _disposeShutdownTimeout = Duration(seconds: 5);
   static const Duration _disposeKillGrace = Duration(milliseconds: 500);
 
   /// Clamps a plugin-requested sleep duration (in seconds) into `[0, 30]`,
   /// treating non-finite or negative values as `0`.
-  static int clampSleepSeconds(num seconds) {
-    if (!seconds.isFinite || seconds <= 0) return 0;
-    if (seconds >= _maxSleepSeconds) return _maxSleepSeconds;
-    return seconds.toInt().clamp(0, _maxSleepSeconds);
-  }
-
-  RateLimiter? _rateLimiter;
+  static int clampSleepSeconds(num seconds) => AidokuAsyncBridge.clampSleepSeconds(seconds);
 
   // Shared HTTP client reused for every plugin that is not given its own.
   static final http.Client _sharedHttpClient = http.Client();
 
-  // HTTP client used for this plugin's `net::send` requests.
-  final http.Client _httpClient;
-
   // Completes when the WASM isolate exits, for any reason (shutdown, an
   // uncaught error, or a kill). Every reply wait races it, so a dead isolate
   // fails the call instead of leaving `port.first` waiting forever.
-  final _IsolateExit _exit;
+  final AidokuIsolateExit _exit;
 
   // ---------------------------------------------------------------------------
   // Factory
@@ -109,7 +100,7 @@ final class AidokuPlugin extends AidokuPluginBase {
 
     // One port for both notifications keeps them ordered: an uncaught error
     // is delivered before the exit that it causes.
-    final exit = _IsolateExit();
+    final exit = AidokuIsolateExit();
     Isolate? isolate;
     final SendPort wasmCmdPort;
     try {
@@ -171,235 +162,11 @@ final class AidokuPlugin extends AidokuPluginBase {
       onLog: onLog,
     );
 
-    asyncPort.listen((Object? msg) async {
-      try {
-        if (msg is WasmHttpMsg) {
-          await plugin._handleHttpMsg(msg);
-        } else if (msg is WasmSleepMsg) {
-          await plugin._handleSleepMsg(msg);
-        } else if (msg is WasmLogMsg) {
-          final line = msg.stackTrace.isEmpty ? '[wasm] ${msg.message}' : '[wasm] ${msg.message}\n${msg.stackTrace}';
-          plugin._onLog?.call(line);
-        } else if (msg is WasmRateLimitMsg) {
-          plugin._rateLimiter = RateLimiter(
-            RateLimitConfig(permits: msg.permits, periodMs: msg.periodMs),
-          );
-        } else if (msg is WasmPartialResultMsg) {
-          final HomePartialResult? decoded = decodeHomePartialResultFromBytes(msg.data);
-          if (decoded != null) plugin.emitPartialResult(decoded);
-        }
-      } on Object catch (e, st) {
-        plugin._onLog?.call('[wasm/async] unhandled error: $e\n$st');
-      }
+    asyncPort.listen((Object? msg) {
+      unawaited(plugin._bridge.handleMessage(msg));
     });
 
     return plugin;
-  }
-
-  Future<void> _waitCancellable(Duration duration) {
-    if (_disposed || duration <= Duration.zero) return Future<void>.value();
-    final completer = Completer<void>();
-    late final Timer timer;
-    void finish() {
-      _activeTimers.remove(timer);
-      _pendingWakeups.remove(finish);
-      if (timer.isActive) timer.cancel();
-      if (!completer.isCompleted) completer.complete();
-    }
-
-    timer = Timer(duration, finish);
-    _activeTimers.add(timer);
-    _pendingWakeups.add(finish);
-    return completer.future;
-  }
-
-  Future<void> _handleSleepMsg(WasmSleepMsg msg) async {
-    try {
-      final int seconds = clampSleepSeconds(msg.seconds);
-      if (!_disposed && seconds > 0) {
-        await _waitCancellable(Duration(seconds: seconds));
-      }
-    } finally {
-      if (_disposed && !_sharedState.isDisposed) {
-        _sharedState.writeError();
-      }
-      if (!_semaphore.isDisposed) {
-        _semaphore.signal();
-      }
-    }
-  }
-
-  Future<void> _handleHttpMsg(WasmHttpMsg msg) async {
-    try {
-      if (_disposed) {
-        _sharedState.writeError();
-        return;
-      }
-      final Uri? uri = Uri.tryParse(msg.url);
-      if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || !uri.hasAuthority || uri.host.isEmpty) {
-        _sharedState.writeError();
-        return;
-      }
-      final String methodStr = msg.method >= 0 && msg.method < _httpMethodNames.length
-          ? _httpMethodNames[msg.method]
-          : 'GET';
-      final int timeoutSeconds = (msg.timeout.isFinite && msg.timeout > 0) ? msg.timeout.toInt().clamp(1, 300) : 30;
-      final attemptTimeout = Duration(seconds: timeoutSeconds);
-
-      const maxRetries = 3;
-      for (var attempt = 0; attempt <= maxRetries; attempt++) {
-        if (_disposed) {
-          _sharedState.writeError();
-          return;
-        }
-        // Enforce rate limiting before every attempt (first and retries).
-        final RateLimiter? limiter = _rateLimiter;
-        if (limiter != null) {
-          final Duration wait = limiter.waitDuration();
-          if (wait > Duration.zero) {
-            await _waitCancellable(wait);
-          }
-          if (_disposed) {
-            _sharedState.writeError();
-            return;
-          }
-          limiter.recordRequest();
-        }
-
-        final request = http.Request(methodStr, uri);
-        request.headers.addAll(msg.headers);
-        // Aidoku's own host adds its WebView user agent when the source sets
-        // none (WasmNet.swift, AidokuRunner.swift). Some sites (Weeb Central)
-        // refuse the Dart client's default `Dart/<version> (dart:io)`.
-        if (!request.headers.keys.any((String k) => k.toLowerCase() == 'user-agent')) {
-          request.headers['User-Agent'] = aidokuDefaultUserAgent;
-        }
-        if (msg.body != null) {
-          request.bodyBytes = Uint8List.fromList(msg.body!);
-        }
-        final elapsed = Stopwatch()..start();
-        final Future<http.StreamedResponse> sendFuture = _httpClient.send(request).timeout(attemptTimeout);
-        final http.StreamedResponse? maybeResponse = await Future.any<http.StreamedResponse?>(
-          <Future<http.StreamedResponse?>>[
-            sendFuture,
-            _disposeCompleter.future.then((_) => null),
-          ],
-        );
-        if (_disposed || maybeResponse == null) {
-          unawaited(
-            sendFuture.then(
-              (http.StreamedResponse s) => s.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel(),
-              onError: (Object _, StackTrace _) {},
-            ),
-          );
-          _sharedState.writeError();
-          return;
-        }
-        final http.StreamedResponse response = maybeResponse;
-        final Duration remaining = attemptTimeout - elapsed.elapsed;
-        final Uint8List body = await _readBoundedResponseBody(
-          response,
-          maxBytes: _maxHttpResponseBytes,
-          timeout: remaining <= Duration.zero ? Duration.zero : remaining,
-          abort: _disposeCompleter.future,
-        );
-
-        if (response.statusCode == 429 && attempt < maxRetries) {
-          final int delayMs = _retryDelayMs(response.headers['retry-after'], attempt);
-          await _waitCancellable(Duration(milliseconds: delayMs));
-          continue;
-        }
-
-        // Collect response headers (lowercased keys for case-insensitive lookup).
-        final respHeaders = <String, String>{};
-        response.headers.forEach((String key, String value) {
-          respHeaders[key.toLowerCase()] = value;
-        });
-        _sharedState.writeResponse(statusCode: response.statusCode, body: body, headers: respHeaders);
-        return;
-      }
-    } on Object {
-      if (!_sharedState.isDisposed) {
-        _sharedState.writeError();
-      }
-    } finally {
-      if (!_semaphore.isDisposed) {
-        _semaphore.signal();
-      }
-    }
-  }
-
-  static Future<Uint8List> _readBoundedResponseBody(
-    http.StreamedResponse response, {
-    required int maxBytes,
-    required Duration timeout,
-    Future<void>? abort,
-  }) async {
-    Future<void> cancelStream() async {
-      try {
-        await response.stream.listen((_) {}, onError: (Object _, StackTrace _) {}).cancel();
-      } on Object {
-        // Best-effort stream cleanup.
-      }
-    }
-
-    final int? declared = response.contentLength;
-    if (declared != null && declared > maxBytes) {
-      await cancelStream();
-      throw FormatException('HTTP response exceeds $maxBytes bytes');
-    }
-    if (timeout <= Duration.zero) {
-      await cancelStream();
-      throw TimeoutException('HTTP response timed out');
-    }
-    final builder = BytesBuilder(copy: false);
-    final done = Completer<Uint8List>();
-    late final StreamSubscription<List<int>> sub;
-    var finished = false;
-    late final Timer timer;
-
-    void fail(Object error, [StackTrace? stackTrace]) {
-      if (finished) return;
-      finished = true;
-      timer.cancel();
-      unawaited(sub.cancel());
-      if (!done.isCompleted) done.completeError(error, stackTrace);
-    }
-
-    sub = response.stream.listen(
-      (List<int> chunk) {
-        if (finished) return;
-        if (builder.length + chunk.length > maxBytes) {
-          fail(FormatException('HTTP response exceeds $maxBytes bytes'));
-          return;
-        }
-        builder.add(chunk);
-      },
-      onError: (Object e, StackTrace st) {
-        if (finished) return;
-        finished = true;
-        timer.cancel();
-        if (!done.isCompleted) done.completeError(e, st);
-      },
-      onDone: () {
-        if (finished) return;
-        finished = true;
-        timer.cancel();
-        if (!done.isCompleted) done.complete(builder.takeBytes());
-      },
-      cancelOnError: true,
-    );
-    timer = Timer(timeout, () {
-      fail(TimeoutException('HTTP response body timed out after $timeout', timeout));
-    });
-    if (abort != null) {
-      unawaited(
-        abort.then((_) {
-          fail(const AidokuIsolateExitedException('http'));
-        }),
-      );
-    }
-    return done.future;
   }
 
   // ---------------------------------------------------------------------------
@@ -590,12 +357,7 @@ final class AidokuPlugin extends AidokuPluginBase {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    if (!_disposeCompleter.isCompleted) _disposeCompleter.complete();
-    for (final void Function() wakeup in _pendingWakeups.toList()) {
-      wakeup();
-    }
-    _activeTimers.clear();
-    _pendingWakeups.clear();
+    _bridge.dispose();
 
     _wasmCmdPort.send(const WasmShutdownCmd());
     // Fail in-flight and subsequent calls immediately without closing the exit
@@ -648,88 +410,4 @@ final class AidokuPlugin extends AidokuPluginBase {
   @override
   Future<Uint8List?> rawGet(String funcName) =>
       _sendReply<Uint8List?>(funcName, (SendPort replyPort) => WasmRawGetCmd(funcName: funcName, replyPort: replyPort));
-}
-
-/// Watches the WASM isolate's exit and error notifications.
-final class _IsolateExit {
-  _IsolateExit() {
-    port.handler = (Object? message) {
-      if (message is List && message.isNotEmpty) {
-        // onError: [error, stackTrace] as strings.
-        _error ??= '${message.first}';
-        return;
-      }
-      // onExit: null.
-      close();
-    };
-  }
-
-  /// Fails pending and future [race] calls immediately while keeping [port]
-  /// open until the isolate actually reports `onExit`.
-  void failPendingCalls() {
-    if (!_callsFailed.isCompleted) _callsFailed.complete();
-  }
-
-  /// Treats the isolate as gone from now on and closes the exit port.
-  void close() {
-    port.close();
-    if (!_callsFailed.isCompleted) _callsFailed.complete();
-    if (!_exited.isCompleted) _exited.complete();
-  }
-
-  final RawReceivePort port = RawReceivePort();
-  final Completer<void> _callsFailed = Completer<void>();
-  final Completer<void> _exited = Completer<void>();
-  String? _error;
-
-  bool get isExited => _exited.isCompleted;
-  Future<void> get exited => _exited.future;
-
-  /// Waits for the first message on [reply], or fails with
-  /// [AidokuIsolateExitedException] once the isolate has exited or disposal
-  /// begins. Closes [reply] either way.
-  ///
-  /// Returns `dynamic`, like `ReceivePort.first`, so call sites keep their
-  /// existing reply casts.
-  Future<dynamic> race(ReceivePort reply, String operation) async {
-    final Future<dynamic> first = reply.first;
-    // The loser of the race must not surface as an unhandled error.
-    first.ignore();
-    try {
-      return await Future.any(<Future<dynamic>>[
-        first,
-        _callsFailed.future.then<dynamic>(
-          (_) => throw AidokuIsolateExitedException(operation, error: _error),
-        ),
-      ]);
-    } finally {
-      reply.close();
-    }
-  }
-}
-
-const List<String> _httpMethodNames = <String>['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'];
-
-/// Parse `Retry-After` header (integer seconds or HTTP-date) and return delay
-/// in milliseconds, falling back to exponential backoff: 1s, 2s, 4s.
-/// Uses exponential backoff as a floor so `Retry-After: 0` doesn't cause
-/// immediate retries. Clamped to 60 seconds max.
-int _retryDelayMs(String? retryAfter, int attempt) {
-  const maxDelayMs = 60000;
-  final int backoffMs = (1000 * (1 << attempt)).clamp(0, maxDelayMs);
-  if (retryAfter != null) {
-    final int? seconds = int.tryParse(retryAfter);
-    if (seconds != null) {
-      final int headerMs = (seconds * 1000).clamp(0, maxDelayMs);
-      return headerMs > backoffMs ? headerMs : backoffMs;
-    }
-    try {
-      final DateTime date = HttpDate.parse(retryAfter);
-      final int headerMs = date.difference(DateTime.now()).inMilliseconds.clamp(0, maxDelayMs);
-      return headerMs > backoffMs ? headerMs : backoffMs;
-    } on Object {
-      // Fall through to exponential backoff.
-    }
-  }
-  return backoffMs;
 }

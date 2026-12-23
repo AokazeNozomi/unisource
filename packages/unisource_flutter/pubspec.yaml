@@ -32,6 +32,8 @@ dependencies:
     path: ../platforms/unisource_android
   unisource_desktop:
     path: ../platforms/unisource_desktop
+  unisource_host_support:
+    path: ../platforms/unisource_host_support
   unisource_ios:
     path: ../platforms/unisource_ios
   unisource_platform_interface:

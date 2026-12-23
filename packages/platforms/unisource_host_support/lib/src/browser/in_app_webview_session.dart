@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:collection';
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:unisource_api/unisource_api.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_cookies.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_overlay.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_scripts.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_cookies.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_navigation.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_overlay.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_scripts.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_teardown.dart';
 
 /// Internal host bridge between `InAppWebViewBrowserPort` and its sessions.
 abstract interface class InAppWebViewPortHost {
@@ -59,19 +60,20 @@ final class InAppWebViewBrowserSession implements BrowserSession {
   final String _bridgeName = BrowserMessageChannel.randomBridgeName();
   final Completer<InAppWebViewController> _ready = Completer<InAppWebViewController>();
   final ValueNotifier<bool> _visible = ValueNotifier<bool>(false);
+  final InAppWebViewStorageWiper _storageWiper = InAppWebViewStorageWiper();
+  late final InAppWebViewNavigationController _navigation = InAppWebViewNavigationController(
+    ops: _ops,
+    offlineAllowedHosts: () => _host.offlineAllowedHosts,
+    controller: () => _controller,
+  );
   bool _visibleDisposed = false;
 
   OverlayEntry? _overlayEntry;
   HeadlessInAppWebView? _headless;
   InAppWebViewController? _controller;
   Future<void>? _teardownFuture;
-  Future<BrowserOutcome<void>>? _wipeFuture;
-  _PendingNav? _nav;
   BrowserPendingOp<void>? _interaction;
-  Uri? _topUrl;
   String? _closedReason;
-
-  static const Duration _quiesceStepTimeout = Duration(milliseconds: 250);
 
   bool get isClosed => _closedReason != null;
 
@@ -168,7 +170,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
 
   void onWebViewCreated(InAppWebViewController controller) {
     if (isClosed) {
-      unawaited(_quiesceController(controller));
+      unawaited(quiesceInAppWebViewController(controller, sessionId: id, log: _host.log));
       return;
     }
     _controller = controller;
@@ -183,7 +185,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
           InAppWebViewScriptBridge.dispatchBridgeMessage(
             raw,
             channels: _channels,
-            documentUrl: _topUrl,
+            documentUrl: _navigation.topUrl,
             onLog: _host.log,
           );
         }
@@ -196,113 +198,33 @@ final class InAppWebViewBrowserSession implements BrowserSession {
   Future<NavigationActionPolicy?> onShouldOverrideUrlLoading(
     InAppWebViewController controller,
     NavigationAction action,
-  ) async {
-    final Uri? uri = action.request.url?.uriValue;
-    if (uri == null) return NavigationActionPolicy.CANCEL;
-    if (!BrowserUrlPolicy.isNavigable(uri)) {
-      if (action.isForMainFrame) _nav?.refused = uri;
-      return NavigationActionPolicy.CANCEL;
-    }
-    final _PendingNav? nav = _nav;
-    if (action.isForMainFrame && nav != null && nav.isLoadData && uri == nav.target) {
-      return NavigationActionPolicy.ALLOW;
-    }
-    if (!InAppWebViewSettingsPolicy.isHostAllowed(uri, _host.offlineAllowedHosts)) {
-      if (action.isForMainFrame) {
-        _nav?.op.settle(BrowserNavigationFailed<BrowserPage>(uri, 'Blocked by offline allowlist'));
-      }
-      return NavigationActionPolicy.CANCEL;
-    }
-    return NavigationActionPolicy.ALLOW;
-  }
+  ) => _navigation.onShouldOverrideUrlLoading(controller, action);
 
   Future<NavigationResponseAction?> onNavigationResponse(
     InAppWebViewController controller,
     NavigationResponse navigationResponse,
-  ) async {
-    if (navigationResponse.isForMainFrame) {
-      _nav?.httpStatus = navigationResponse.response?.statusCode;
-    }
-    return NavigationResponseAction.ALLOW;
-  }
+  ) => _navigation.onNavigationResponse(controller, navigationResponse);
 
   Future<WebResourceResponse?> onShouldInterceptRequest(
     InAppWebViewController controller,
     WebResourceRequest request,
-  ) async {
-    final Uri uri = request.url.uriValue;
-    if (InAppWebViewSettingsPolicy.isHostAllowed(uri, _host.offlineAllowedHosts)) return null;
-    return WebResourceResponse(statusCode: 403, reasonPhrase: 'Offline');
-  }
+  ) => _navigation.onShouldInterceptRequest(controller, request);
 
-  void onLoadStart(InAppWebViewController controller, WebUri? url) {
-    final Uri? uri = url?.uriValue;
-    if (uri != null) _topUrl = uri;
-  }
+  void onLoadStart(InAppWebViewController controller, WebUri? url) => _navigation.onLoadStart(controller, url);
 
-  void onLoadStop(InAppWebViewController controller, WebUri? url) {
-    final Uri? uri = url?.uriValue;
-    if (uri != null) _topUrl = uri;
-    final _PendingNav? nav = _nav;
-    if (nav == null || nav.op.isSettled) return;
-    final Uri? refused = nav.refused;
-    if (refused != null) {
-      nav.op.settle(
-        BrowserCapabilityUnavailable<BrowserPage>(
-          'navigation',
-          'Navigation to $refused refused (only http, https, about:blank)',
-        ),
-      );
-      return;
-    }
-    nav.op.settle(
-      BrowserCompleted<BrowserPage>(
-        BrowserPage(finalUrl: uri ?? nav.target, statusCode: nav.httpStatus),
-      ),
-    );
-  }
+  void onLoadStop(InAppWebViewController controller, WebUri? url) => _navigation.onLoadStop(controller, url);
 
   void onReceivedError(
     InAppWebViewController controller,
     WebResourceRequest request,
     WebResourceError error,
-  ) {
-    if (request.isForMainFrame != true) return;
-    final _PendingNav? nav = _nav;
-    if (nav == null || nav.op.isSettled) return;
-    final Uri? refused = nav.refused;
-    if (refused != null) {
-      nav.op.settle(
-        BrowserCapabilityUnavailable<BrowserPage>(
-          'navigation',
-          'Navigation to $refused refused (only http, https, about:blank)',
-        ),
-      );
-      return;
-    }
-    final Uri failingUrl = request.url.uriValue;
-    if (error.type == WebResourceErrorType.NO_PERMISSIONS_TO_READ_FILE ||
-        (!nav.isLoadData && !BrowserUrlPolicy.isNavigable(failingUrl))) {
-      nav.op.settle(
-        const BrowserCapabilityUnavailable<BrowserPage>(
-          'navigation',
-          'WebView refused a local or disallowed scheme target (only http, https, about:blank)',
-        ),
-      );
-      return;
-    }
-    nav.op.settle(BrowserNavigationFailed<BrowserPage>(failingUrl, error.description));
-  }
+  ) => _navigation.onReceivedError(controller, request, error);
 
   void onReceivedHttpError(
     InAppWebViewController controller,
     WebResourceRequest request,
     WebResourceResponse errorResponse,
-  ) {
-    if (request.isForMainFrame == true) {
-      _nav?.httpStatus = errorResponse.statusCode;
-    }
-  }
+  ) => _navigation.onReceivedHttpError(controller, request, errorResponse);
 
   BrowserCancelled<T>? checkAlive<T>(CancellationToken? cancel) {
     if (_host.isBackgrounded) return BrowserCancelled<T>('app-backgrounded');
@@ -314,27 +236,12 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     );
   }
 
-  _PendingNav beginNavigation(
+  InAppWebViewPendingNav beginNavigation(
     Uri url,
     CancellationToken? cancel,
     String opName, {
     bool isLoadData = false,
-  }) {
-    _nav?.op.cancel('Superseded by a new load');
-    final BrowserPendingOp<BrowserPage> op = _ops.track<BrowserPage>(
-      opName,
-      cancel,
-      onCancel: () => unawaited(_controller?.stopLoading()),
-    );
-    final nav = _PendingNav(op, url, isLoadData: isLoadData);
-    _nav = nav;
-    unawaited(
-      op.future.whenComplete(() {
-        if (identical(_nav, nav)) _nav = null;
-      }),
-    );
-    return nav;
-  }
+  }) => _navigation.beginNavigation(url, cancel, opName, isLoadData: isLoadData);
 
   @override
   Future<BrowserOutcome<BrowserPage>> loadUrl(
@@ -352,7 +259,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     if (!InAppWebViewSettingsPolicy.isHostAllowed(url, _host.offlineAllowedHosts)) {
       return BrowserNavigationFailed<BrowserPage>(url, 'Blocked by offline allowlist');
     }
-    final _PendingNav nav = beginNavigation(url, cancel, 'loadUrl');
+    final InAppWebViewPendingNav nav = beginNavigation(url, cancel, 'loadUrl');
     try {
       final BrowserOutcome<void> outcome = await _host.runWithOwnedStorage<void>(
         source,
@@ -386,7 +293,7 @@ final class InAppWebViewBrowserSession implements BrowserSession {
       'loadData',
     );
     if (refused != null) return refused;
-    final _PendingNav nav = beginNavigation(baseUrl, cancel, 'loadData', isLoadData: true);
+    final InAppWebViewPendingNav nav = beginNavigation(baseUrl, cancel, 'loadData', isLoadData: true);
     try {
       final BrowserOutcome<void> outcome = await _host.runWithOwnedStorage<void>(
         source,
@@ -628,36 +535,13 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     dismissInteraction(BrowserCancelled<void>(reason));
   }
 
-  Future<void> _quiesceController(InAppWebViewController controller) async {
-    Future<void> runStep(String label, Future<void> Function() step) async {
-      try {
-        await step().timeout(_quiesceStepTimeout);
-      } on Object catch (e) {
-        _host.log('quiesce $label for $id failed: $e');
-      }
-    }
-
-    await runStep('stopLoading', controller.stopLoading);
-    await runStep(
-      'about:blank',
-      () => controller.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))),
-    );
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      // Use per-WebView WebView.onPause() rather than WebView.pauseTimers(),
-      // which is process-global on Android and would freeze sibling or future
-      // WebViews, and avoid iOS pauseTimers(), which runs alert() and holds
-      // WKUIDelegate completion handlers across teardown.
-      await runStep('pause', controller.pause);
-    }
-  }
-
   Future<void> _teardown(String reason) async {
     try {
       cancelAllOperations(reason);
       _channels.clear();
       final InAppWebViewController? controller = _controller;
       if (controller != null) {
-        await _quiesceController(controller);
+        await quiesceInAppWebViewController(controller, sessionId: id, log: _host.log);
       }
       final OverlayEntry? overlayEntry = _overlayEntry;
       _overlayEntry = null;
@@ -696,31 +580,6 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     }
   }
 
-  Future<BrowserOutcome<void>> _ensureStorageWiped() {
-    final Future<BrowserOutcome<void>>? existing = _wipeFuture;
-    if (existing != null) return existing;
-    final completer = Completer<BrowserOutcome<void>>();
-    final Future<BrowserOutcome<void>> attempt = completer.future;
-    _wipeFuture = attempt;
-    unawaited(() async {
-      try {
-        await _host.wipeStorageOnSessionClose(source);
-        completer.complete(const BrowserCompleted<void>(null));
-      } on Object catch (e) {
-        if (identical(_wipeFuture, attempt)) {
-          _wipeFuture = null;
-        }
-        completer.complete(
-          BrowserCapabilityUnavailable<void>(
-            'close',
-            'Storage deletion not confirmed: $e',
-          ),
-        );
-      }
-    }());
-    return attempt;
-  }
-
   Future<BrowserOutcome<void>> closeWithReason(
     String reason, {
     bool wipeStorage = true,
@@ -734,19 +593,9 @@ final class InAppWebViewBrowserSession implements BrowserSession {
     if (!wipeStorage) {
       return const BrowserCompleted<void>(null);
     }
-    return _ensureStorageWiped();
+    return _storageWiper.ensureWiped(() => _host.wipeStorageOnSessionClose(source));
   }
 
   @override
   Future<BrowserOutcome<void>> close() => closeWithReason('Session closed');
-}
-
-final class _PendingNav {
-  _PendingNav(this.op, this.target, {this.isLoadData = false});
-
-  final BrowserPendingOp<BrowserPage> op;
-  final Uri target;
-  final bool isLoadData;
-  Uri? refused;
-  int? httpStatus;
 }

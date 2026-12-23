@@ -29,15 +29,23 @@ Future<Uint8List> readBoundedBody(
   }
   final builder = BytesBuilder(copy: false);
   final done = Completer<Uint8List>();
-  late final StreamSubscription<List<int>> sub;
+  StreamSubscription<List<int>>? sub;
   Timer? timer;
+  CancellationRegistration? cancelReg;
   var finished = false;
+  var pendingCancelSub = false;
 
   void finishError(Object error, [StackTrace? stackTrace]) {
     if (finished) return;
     finished = true;
     timer?.cancel();
-    unawaited(sub.cancel());
+    cancelReg?.cancel();
+    final activeSub = sub;
+    if (activeSub != null) {
+      unawaited(activeSub.cancel());
+    } else {
+      pendingCancelSub = true;
+    }
     if (!done.isCompleted) done.completeError(error, stackTrace);
   }
 
@@ -54,28 +62,31 @@ Future<Uint8List> readBoundedBody(
       if (finished) return;
       finished = true;
       timer?.cancel();
+      cancelReg?.cancel();
       if (!done.isCompleted) done.completeError(e, st);
     },
     onDone: () {
       if (finished) return;
       finished = true;
       timer?.cancel();
+      cancelReg?.cancel();
       if (!done.isCompleted) done.complete(builder.takeBytes());
     },
     cancelOnError: true,
   );
+  if (pendingCancelSub) {
+    unawaited(sub.cancel());
+  }
 
-  if (timeout != null) {
+  if (!finished && timeout != null) {
     timer = Timer(timeout, () {
       finishError(TimeoutException('Response body timed out after $timeout', timeout));
     });
   }
-  if (cancel != null) {
-    unawaited(
-      cancel.whenCancelled.then((_) {
-        finishError(_cancelled(cancel.reason, url));
-      }),
-    );
+  if (!finished && cancel != null) {
+    cancelReg = cancel.addListener(() {
+      finishError(_cancelled(cancel.reason, url));
+    });
   }
   return done.future;
 }

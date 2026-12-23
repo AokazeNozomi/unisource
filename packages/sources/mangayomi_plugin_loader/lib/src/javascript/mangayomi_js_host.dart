@@ -7,10 +7,12 @@ import 'package:mangayomi_plugin_loader/src/host/crypto.dart';
 import 'package:mangayomi_plugin_loader/src/host/date_parser.dart';
 import 'package:mangayomi_plugin_loader/src/host/dom_document.dart';
 import 'package:mangayomi_plugin_loader/src/host/js_unpacker.dart';
+import 'package:mangayomi_plugin_loader/src/host/mangayomi_isolate_host_base.dart';
 import 'package:mangayomi_plugin_loader/src/host/preferences_store.dart';
 import 'package:mangayomi_plugin_loader/src/host/text_helpers.dart';
 import 'package:mangayomi_plugin_loader/src/host/webview_bridge.dart';
 import 'package:mangayomi_plugin_loader/src/javascript/js_assets.g.dart';
+import 'package:mangayomi_plugin_loader/src/javascript/mangayomi_js_dom_bridge.dart';
 import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_filter.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
@@ -53,21 +55,6 @@ final class MangayomiJsBridgeCallbacks {
   parseEpubChapter;
 }
 
-/// Metadata discovered when loading a Mangayomi JS extension.
-final class MangayomiLoadedInfo {
-  const MangayomiLoadedInfo({
-    required this.supportsLatest,
-    required this.baseUrl,
-    required this.headers,
-    required this.preferences,
-  });
-
-  final bool supportsLatest;
-  final String baseUrl;
-  final Map<String, String> headers;
-  final List<SourcePreference> preferences;
-}
-
 /// Hosts one Mangayomi JavaScript extension (`sourceCodeLanguage: 1`) inside a
 /// [SourceJsRuntime].
 final class MangayomiJsHost {
@@ -106,12 +93,12 @@ final class MangayomiJsHost {
     );
     await runtime.evaluate(mangayomiOperationsJs, filename: 'mangayomi/operations.js', cancel: cancel);
     final raw = (await _op('__myOpsLoad', const <Object?>[], cancel))! as Map<String, Object?>;
-    final List<SourcePreference> prefs = _decodePreferences(raw['preferences']);
+    final List<SourcePreference> prefs = decodeMangayomiPreferences(raw['preferences']);
     preferences.seedDefaults(prefs);
     return MangayomiLoadedInfo(
       supportsLatest: raw['supportsLatest'] != false,
       baseUrl: (raw['baseUrl'] as String?) ?? source.baseUrl ?? '',
-      headers: _stringMap(raw['headers']),
+      headers: mangayomiStringMap(raw['headers']),
       preferences: prefs,
     );
   }
@@ -120,7 +107,7 @@ final class MangayomiJsHost {
 
   Future<Map<String, String>> getHeaders(String url, {CancellationToken? cancel}) async {
     final Object? raw = await _op('__myOpsGetHeaders', <Object?>[url], cancel);
-    return _stringMap(raw);
+    return mangayomiStringMap(raw);
   }
 
   Future<MPages> getPopular(int page, {CancellationToken? cancel}) async {
@@ -176,7 +163,7 @@ final class MangayomiJsHost {
 
   Future<List<SourcePreference>> getSourcePreferences({CancellationToken? cancel}) async {
     final Object? raw = await _op('__myOpsGetSourcePreferences', const <Object?>[], cancel);
-    return _decodePreferences(raw);
+    return decodeMangayomiPreferences(raw);
   }
 
   Future<Object?> _op(String function, List<Object?> args, CancellationToken? cancel) async {
@@ -210,7 +197,7 @@ final class MangayomiJsHost {
     runtime.bridge.registerAsync('__myHost.http', (List<Object?> args) async {
       final String method = _strArg(args, 0, fallback: 'GET');
       final String url = _strArg(args, 1);
-      final Map<String, String>? headers = _nullableStringMap(_arg(args, 2));
+      final Map<String, String>? headers = mangayomiNullableStringMap(_arg(args, 2));
       final Object? body = _arg(args, 3);
       final Object? rawCopy = _arg(args, 4);
       final Map<String, Object?>? reqCopyWith = rawCopy is Map<Object?, Object?>
@@ -234,7 +221,7 @@ final class MangayomiJsHost {
 
     runtime.bridge.registerAsync('__myHost.webview', (List<Object?> args) {
       final String url = _strArg(args, 0);
-      final Map<String, String> headers = _stringMap(_arg(args, 1));
+      final Map<String, String> headers = mangayomiStringMap(_arg(args, 1));
       final List<String> scripts = _stringList(_arg(args, 2));
       final int timeoutSeconds = clampWebViewTimeoutSeconds(_arg(args, 3));
       return callbacks.webview(url, headers, scripts, timeoutSeconds);
@@ -247,18 +234,18 @@ final class MangayomiJsHost {
     });
 
     runtime.bridge.registerAsync('__myHost.createHlsProxyUrl', (List<Object?> args) {
-      return callbacks.createHlsProxyUrl(_strArg(args, 0), _stringMap(_arg(args, 1)));
+      return callbacks.createHlsProxyUrl(_strArg(args, 0), mangayomiStringMap(_arg(args, 1)));
     });
 
     runtime.bridge.registerAsync('__myHost.parseEpub', (List<Object?> args) {
-      return callbacks.parseEpub(_strArg(args, 0), _strArg(args, 1), _stringMap(_arg(args, 2)));
+      return callbacks.parseEpub(_strArg(args, 0), _strArg(args, 1), mangayomiStringMap(_arg(args, 2)));
     });
 
     runtime.bridge.registerAsync('__myHost.parseEpubChapter', (List<Object?> args) {
       return callbacks.parseEpubChapter(
         _strArg(args, 0),
         _strArg(args, 1),
-        _stringMap(_arg(args, 2)),
+        mangayomiStringMap(_arg(args, 2)),
         _strArg(args, 3),
       );
     });
@@ -331,123 +318,7 @@ final class MangayomiJsHost {
     });
 
     // Synchronous DOM + XPath bridge.
-    _installDomBridge();
-  }
-
-  void _installDomBridge() {
-    _sync('__myDom.clear', (JsContext c, List<JsValue> args) {
-      _dom.clear();
-      return c.undefined();
-    });
-    _sync('__myDom.docElement', (JsContext c, List<JsValue> args) {
-      final doc = MDocument.parse(_jsStr(args, 0));
-      final MElement? el = switch (_jsStr(args, 1)) {
-        'body' => doc.body,
-        'documentElement' => doc.documentElement,
-        'head' => doc.head,
-        _ => doc.parent,
-      };
-      return c.fromDart(_dom.store(el));
-    });
-    _sync('__myDom.docString', (JsContext c, List<JsValue> args) {
-      final doc = MDocument.parse(_jsStr(args, 0));
-      return c.string(_jsStr(args, 1) == 'text' ? doc.text : doc.outerHtml);
-    });
-    _sync('__myDom.docSelectFirst', (JsContext c, List<JsValue> args) {
-      final doc = MDocument.parse(_jsStr(args, 0));
-      return c.fromDart(_dom.store(doc.selectFirst(_jsStr(args, 1))));
-    });
-    _sync('__myDom.docSelect', (JsContext c, List<JsValue> args) {
-      final doc = MDocument.parse(_jsStr(args, 0));
-      final keys = <int>[for (final MElement e in doc.select(_jsStr(args, 1))) _dom.store(e)];
-      return c.fromDart(keys);
-    });
-    _sync('__myDom.docXpath', (JsContext c, List<JsValue> args) {
-      return c.fromDart(MDocument.parse(_jsStr(args, 0)).xpath(_jsStr(args, 1)));
-    });
-    _sync('__myDom.docXpathFirst', (JsContext c, List<JsValue> args) {
-      return c.string(MDocument.parse(_jsStr(args, 0)).xpathFirst(_jsStr(args, 1)));
-    });
-    _sync('__myDom.docBy', (JsContext c, List<JsValue> args) {
-      final doc = MDocument.parse(_jsStr(args, 0));
-      final String name = _jsStr(args, 2);
-      final List<MElement> list = switch (_jsStr(args, 1)) {
-        'children' => doc.children,
-        'getElementsByTagName' => doc.getElementsByTagName(name),
-        _ => doc.getElementsByClassName(name),
-      };
-      return c.fromDart(<int>[for (final MElement e in list) _dom.store(e)]);
-    });
-    _sync('__myDom.docById', (JsContext c, List<JsValue> args) {
-      return c.fromDart(_dom.store(MDocument.parse(_jsStr(args, 0)).getElementById(_jsStr(args, 1))));
-    });
-    _sync('__myDom.docAttr', (JsContext c, List<JsValue> args) {
-      return c.string(MDocument.parse(_jsStr(args, 0)).attr(_jsStr(args, 1)));
-    });
-    _sync('__myDom.docHasAttr', (JsContext c, List<JsValue> args) {
-      return c.boolean(MDocument.parse(_jsStr(args, 0)).hasAttr(_jsStr(args, 1)));
-    });
-
-    _sync('__myDom.eleString', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      final String value = switch (_jsStr(args, 0)) {
-        'text' => el?.text ?? '',
-        'innerHtml' => el?.innerHtml ?? '',
-        'outerHtml' => el?.outerHtml ?? '',
-        'className' => el?.className ?? '',
-        'localName' => el?.localName ?? '',
-        'namespaceUri' => el?.namespaceUri ?? '',
-        'getSrc' => el?.getSrc ?? '',
-        'getImg' => el?.getImg ?? '',
-        'getHref' => el?.getHref ?? '',
-        _ => el?.getDataSrc ?? '',
-      };
-      return c.string(value);
-    });
-    _sync('__myDom.eleSibling', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      final MElement? next = switch (_jsStr(args, 0)) {
-        'parent' => el?.parent,
-        'nextElementSibling' => el?.nextElementSibling,
-        _ => el?.previousElementSibling,
-      };
-      return c.fromDart(_dom.store(next));
-    });
-    _sync('__myDom.eleBy', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 2));
-      final String name = _jsStr(args, 1);
-      final List<MElement> list = switch (_jsStr(args, 0)) {
-        'children' => el?.children ?? const <MElement>[],
-        'getElementsByTagName' => el?.getElementsByTagName(name) ?? const <MElement>[],
-        _ => el?.getElementsByClassName(name) ?? const <MElement>[],
-      };
-      return c.fromDart(<int>[for (final MElement e in list) _dom.store(e)]);
-    });
-    _sync('__myDom.eleSelectFirst', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      return c.fromDart(_dom.store(el?.selectFirst(_jsStr(args, 0))));
-    });
-    _sync('__myDom.eleSelect', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      final List<MElement> list = el?.select(_jsStr(args, 0)) ?? const <MElement>[];
-      return c.fromDart(<int>[for (final MElement e in list) _dom.store(e)]);
-    });
-    _sync('__myDom.eleAttr', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      return c.string(el?.attr(_jsStr(args, 0)) ?? '');
-    });
-    _sync('__myDom.eleHasAttr', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      return c.boolean(el?.hasAttr(_jsStr(args, 0)) ?? false);
-    });
-    _sync('__myDom.eleXpath', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      return c.fromDart(el?.xpath(_jsStr(args, 0)) ?? const <String>[]);
-    });
-    _sync('__myDom.eleXpathFirst', (JsContext c, List<JsValue> args) {
-      final MElement? el = _dom.get(_jsInt(c, args, 1));
-      return c.string(el?.xpathFirst(_jsStr(args, 0)) ?? '');
-    });
+    installMangayomiJsDomBridge(runtime, _dom);
   }
 
   void _sync(String path, JsValue Function(JsContext c, List<JsValue> args) fn) {
@@ -464,30 +335,7 @@ final class MangayomiJsHost {
   static String _strArg(List<Object?> args, int index, {String fallback = ''}) =>
       _arg(args, index)?.toString() ?? fallback;
   static String _jsStr(List<JsValue> args, int index) => index < args.length ? args[index].toDartString() : '';
-  static int _jsInt(JsContext c, List<JsValue> args, int index) =>
-      index < args.length ? ((c.toDart(args[index]) as num?)?.toInt() ?? 0) : 0;
-
-  static Map<String, String> _stringMap(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return const <String, String>{};
-    return <String, String>{
-      for (final MapEntry<Object?, Object?> e in raw.entries)
-        if (e.key != null && e.value != null) '${e.key}': '${e.value}',
-    };
-  }
-
-  static Map<String, String>? _nullableStringMap(Object? raw) {
-    if (raw is! Map<Object?, Object?>) return null;
-    return _stringMap(raw);
-  }
 
   static List<String> _stringList(Object? raw) =>
       raw is List<Object?> ? <String>[for (final Object? e in raw) '$e'] : const <String>[];
-
-  static List<SourcePreference> _decodePreferences(Object? raw) {
-    if (raw is! List<Object?>) return const <SourcePreference>[];
-    return <SourcePreference>[
-      for (final Object? item in raw)
-        if (item is Map<Object?, Object?>) SourcePreference.fromJson(Map<String, Object?>.from(item)),
-    ];
-  }
 }

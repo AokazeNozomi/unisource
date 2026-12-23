@@ -11,9 +11,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:unisource_api/unisource_api.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_browser_port.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_overlay.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_scripts.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_browser_port.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_overlay.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_scripts.dart';
 import 'package:unisource_platform_interface/unisource_platform_interface.dart';
 
 SourceIdentity _source(String id) => SourceIdentity(

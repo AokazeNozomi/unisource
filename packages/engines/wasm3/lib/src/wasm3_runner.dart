@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:typed_data' show Uint8List;
 
-import 'package:ffi/ffi.dart' show Arena, Utf8, Utf8Pointer, calloc, malloc, using;
+import 'package:ffi/ffi.dart' show Arena, Utf8, Utf8Pointer, malloc, using;
 import 'package:wasm3/src/wasm3_bindings.dart';
 import 'package:wasm3/src/wasm3_bindings_generated.dart';
+import 'package:wasm3/src/wasm3_import_section.dart';
+import 'package:wasm3/src/wasm3_trampolines.dart';
 import 'package:wasm_runner/wasm_runner.dart';
 
 export 'package:wasm3/src/wasm3_bindings.dart' show WasmRuntimeException, WasmTrapException;
@@ -39,10 +41,10 @@ class Wasm3Runner implements WasmRunner {
   final ffi.Pointer<ffi.Uint8> _wasmBuf;
   // Single NativeCallable shared by all host import callbacks.
   final ffi.NativeCallable<M3RawCallFn> _callable;
-  // IDs registered in _callbackMap for this runner instance.
+  // IDs registered in Wasm3Trampolines for this runner instance.
   final Set<int> _callbackIds;
   // Owns native trap strings returned from host callbacks until `call` unwinds.
-  final _TrapBuffer _trapBuffer;
+  final Wasm3TrapBuffer _trapBuffer;
 
   /// Default linear memory limit per runtime (64 MiB = 1024 WASM pages).
   static const int defaultMemoryLimit = 64 * 1024 * 1024;
@@ -51,70 +53,6 @@ class Wasm3Runner implements WasmRunner {
   bool _disposed = false;
   bool _disposePending = false;
   bool _nativeFreed = false;
-
-  // ---------------------------------------------------------------------------
-  // Static callback dispatch
-  // ---------------------------------------------------------------------------
-
-  /// Global map of callback ID → Dart function + metadata.
-  static final Map<int, _CallbackEntry> _callbackMap = {};
-  static int _nextCallbackId = 1;
-
-  /// The shared M3RawCall implementation dispatched via userdata ID.
-  static ffi.Pointer<ffi.Void> _rawCallback(
-    ffi.Pointer<M3Runtime> runtime,
-    ffi.Pointer<M3ImportContext> ctx,
-    ffi.Pointer<ffi.Uint64> sp,
-    ffi.Pointer<ffi.Void> mem,
-  ) {
-    final int id = ctx.ref.userdata.address;
-    final _CallbackEntry? entry = _callbackMap[id];
-    if (entry == null) return ffi.nullptr;
-
-    final ffi.Pointer<M3Function> func = ctx.ref.function;
-    final int retCount = m3_GetRetCount(func);
-    final int argCount = m3_GetArgCount(func);
-
-    try {
-      if (entry.fn == null) {
-        // Unregistered import — write type-correct stub.
-        if (retCount > 0) {
-          _writeDefaultReturn(sp, m3_GetRetType(func, 0));
-        }
-        return ffi.nullptr;
-      }
-
-      // Read arguments from the stack.
-      final dartArgs = <Object?>[];
-      for (var i = 0; i < argCount; i++) {
-        final M3ValueType type = m3_GetArgType(func, i);
-        dartArgs.add(_readStackSlot(sp + retCount + i, type));
-      }
-
-      final Object? result = Function.apply(entry.fn!, dartArgs);
-
-      // Write return value.
-      if (retCount > 0) {
-        if (result is int) {
-          _writeStackSlot(sp, result, m3_GetRetType(func, 0));
-        } else if (result is double) {
-          _writeStackSlotDouble(sp, result, m3_GetRetType(func, 0));
-        } else {
-          // Future (async not supported) or null → type-correct stub.
-          _writeDefaultReturn(sp, m3_GetRetType(func, 0));
-        }
-      }
-      return ffi.nullptr;
-    } on Object catch (e, st) {
-      entry.onLog?.call(
-        '[CB] ${e is Error ? 'error' : 'exception'} in host import '
-        '${entry.name}: $e\n$st',
-      );
-      return entry.trapBuffer
-          .record('[trap] host import ${entry.name} failed: $e', cause: e, stackTrace: st)
-          .cast<ffi.Void>();
-    }
-  }
 
   // ---------------------------------------------------------------------------
   // Factory
@@ -150,7 +88,7 @@ class Wasm3Runner implements WasmRunner {
     ffi.Pointer<ffi.Uint8> wasmBuf = ffi.nullptr;
     ffi.NativeCallable<M3RawCallFn>? callable;
     final callbackIds = <int>{};
-    final trapBuffer = _TrapBuffer();
+    final trapBuffer = Wasm3TrapBuffer();
 
     try {
       rt = bindings.newRuntime(env, stackSize);
@@ -184,21 +122,22 @@ class Wasm3Runner implements WasmRunner {
       moduleLoaded = true;
 
       // Create the shared NativeCallable for all host import callbacks.
-      callable = ffi.NativeCallable<M3RawCallFn>.isolateLocal(_rawCallback);
+      callable = ffi.NativeCallable<M3RawCallFn>.isolateLocal(Wasm3Trampolines.rawCallback);
 
       // Link host function imports. wasm3 doesn't support wildcard linking, so
       // we parse the WASM import section to enumerate function imports, then
       // link stubs for unmatched ones and Dart functions for matched ones.
-      final List<({String module, String name})> wasmImports = _parseImportSection(wasmBytes);
+      final List<({String module, String name})> wasmImports = parseWasmImportSection(wasmBytes);
 
       for (final (:String module, :String name) in wasmImports) {
         final Function? dartFn = imports[module]?[name];
-        final int id = _nextCallbackId++;
-        _callbackMap[id] = _CallbackEntry(
-          fn: dartFn,
-          onLog: onLog,
-          name: '$module::$name',
-          trapBuffer: trapBuffer,
+        final int id = Wasm3Trampolines.register(
+          Wasm3CallbackEntry(
+            fn: dartFn,
+            onLog: onLog,
+            name: '$module::$name',
+            trapBuffer: trapBuffer,
+          ),
         );
         callbackIds.add(id);
 
@@ -230,9 +169,7 @@ class Wasm3Runner implements WasmRunner {
         trapBuffer: trapBuffer,
       );
     } on Object {
-      for (final id in callbackIds) {
-        _callbackMap.remove(id);
-      }
+      Wasm3Trampolines.unregisterAll(callbackIds);
       trapBuffer.clear();
       callable?.close();
       if (!moduleLoaded && mod != ffi.nullptr) {
@@ -331,7 +268,6 @@ class Wasm3Runner implements WasmRunner {
         }
       });
 
-      // Read return value.
       final int retCount = _bindings.getRetCount(func);
       if (retCount == 0) return null;
 
@@ -372,7 +308,7 @@ class Wasm3Runner implements WasmRunner {
   void writeMemory(int offset, Uint8List bytes) {
     _checkNotDisposed();
     final int size = memorySize;
-    if (offset < 0 || offset > size || bytes.length > size - offset) {
+    if (offset < 0 || lengthOutOfBounds(offset, bytes.length, size)) {
       throw WasmRuntimeException(
         'writeMemory($offset, ${bytes.length}): out of bounds ($size bytes)',
       );
@@ -387,6 +323,9 @@ class Wasm3Runner implements WasmRunner {
       mem.asTypedList(size).setRange(offset, offset + bytes.length, bytes);
     });
   }
+
+  static bool lengthOutOfBounds(int offset, int length, int size) =>
+      length < 0 || offset > size || length > size - offset;
 
   @override
   int get memorySize {
@@ -410,10 +349,7 @@ class Wasm3Runner implements WasmRunner {
     _nativeFreed = true;
     _disposePending = false;
 
-    // Remove callback entries for this runner.
-    for (final int id in _callbackIds) {
-      _callbackMap.remove(id);
-    }
+    Wasm3Trampolines.unregisterAll(_callbackIds);
     _trapBuffer.clear();
 
     _callable.close();
@@ -469,223 +405,4 @@ class Wasm3Runner implements WasmRunner {
       }
     });
   }
-
-  // ---------------------------------------------------------------------------
-  // Stack slot helpers (used in M3RawCall callback)
-  // ---------------------------------------------------------------------------
-
-  /// Read a value from a uint64_t stack slot based on its M3ValueType.
-  static Object? _readStackSlot(
-    ffi.Pointer<ffi.Uint64> slot,
-    M3ValueType type,
-  ) {
-    switch (type) {
-      case M3ValueType.c_m3Type_i32:
-        return slot.cast<ffi.Int32>().value;
-      case M3ValueType.c_m3Type_i64:
-        return slot.cast<ffi.Int64>().value;
-      case M3ValueType.c_m3Type_f32:
-        return slot.cast<ffi.Float>().value;
-      case M3ValueType.c_m3Type_f64:
-        return slot.cast<ffi.Double>().value;
-      default:
-        return null;
-    }
-  }
-
-  /// Write an int value into a uint64_t return slot.
-  static void _writeStackSlot(
-    ffi.Pointer<ffi.Uint64> slot,
-    int value,
-    M3ValueType type,
-  ) {
-    switch (type) {
-      case M3ValueType.c_m3Type_i64:
-        slot.cast<ffi.Int64>().value = value;
-      case M3ValueType.c_m3Type_f32:
-        slot.cast<ffi.Float>().value = value.toDouble();
-      case M3ValueType.c_m3Type_f64:
-        slot.cast<ffi.Double>().value = value.toDouble();
-      default: // i32
-        slot.cast<ffi.Int32>().value = value;
-    }
-  }
-
-  /// Write a double value into a uint64_t return slot.
-  static void _writeStackSlotDouble(
-    ffi.Pointer<ffi.Uint64> slot,
-    double value,
-    M3ValueType type,
-  ) {
-    switch (type) {
-      case M3ValueType.c_m3Type_f32:
-        slot.cast<ffi.Float>().value = value;
-      case M3ValueType.c_m3Type_i32:
-        slot.cast<ffi.Int32>().value = value.toInt();
-      case M3ValueType.c_m3Type_i64:
-        slot.cast<ffi.Int64>().value = value.toInt();
-      default: // f64
-        slot.cast<ffi.Double>().value = value;
-    }
-  }
-
-  /// Write a type-correct default (-1 / -1.0) into a return slot.
-  static void _writeDefaultReturn(
-    ffi.Pointer<ffi.Uint64> sp,
-    M3ValueType type,
-  ) {
-    switch (type) {
-      case M3ValueType.c_m3Type_i64:
-        sp.cast<ffi.Int64>().value = -1;
-      case M3ValueType.c_m3Type_f32:
-        sp.cast<ffi.Float>().value = -1.0;
-      case M3ValueType.c_m3Type_f64:
-        sp.cast<ffi.Double>().value = -1.0;
-      default: // i32
-        sp.cast<ffi.Int32>().value = -1;
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Internal types
-// ---------------------------------------------------------------------------
-
-/// Parse the WASM binary import section to enumerate all function imports.
-///
-/// Returns a list of (module, name) pairs for function imports (`kind == 0x00`)
-/// declared in the binary. wasm3 requires exact (module, function) pairs for
-/// linking — wildcard names are not supported.
-List<({String module, String name})> _parseImportSection(Uint8List bytes) {
-  if (bytes.length < 8) return const [];
-  var offset = 8; // Skip WASM magic + version header.
-
-  int readByte() {
-    if (offset >= bytes.length) {
-      throw const WasmRuntimeException('Unexpected end of WASM binary while reading import section');
-    }
-    return bytes[offset++];
-  }
-
-  /// Read an unsigned 32-bit LEB128 varint with overflow and bounds guards.
-  int readLeb128() {
-    var result = 0;
-    var shift = 0;
-    while (true) {
-      final int byte = readByte();
-      if (shift == 28 && (byte & 0xf0) != 0) {
-        throw const WasmRuntimeException('LEB128 integer overflow in WASM binary');
-      }
-      result |= (byte & 0x7f) << shift;
-      if (byte & 0x80 == 0) break;
-      shift += 7;
-      if (shift >= 35) {
-        throw const WasmRuntimeException('LEB128 integer overflow in WASM binary');
-      }
-    }
-    return result;
-  }
-
-  String readString() {
-    final int len = readLeb128();
-    if (len < 0 || len > bytes.length - offset) {
-      throw const WasmRuntimeException('Invalid UTF-8 string length in WASM import section');
-    }
-    final String s = utf8.decode(bytes.sublist(offset, offset + len));
-    offset += len;
-    return s;
-  }
-
-  while (offset < bytes.length) {
-    final int sectionId = readByte();
-    final int sectionSize = readLeb128();
-    if (sectionSize < 0 || sectionSize > bytes.length - offset) {
-      throw const WasmRuntimeException('Invalid section size in WASM binary');
-    }
-    final int sectionEnd = offset + sectionSize;
-
-    if (sectionId != 2) {
-      // Not the import section — skip.
-      offset = sectionEnd;
-      continue;
-    }
-
-    // Parse the import section.
-    final int count = readLeb128();
-    final imports = <({String module, String name})>[];
-
-    for (var i = 0; i < count; i++) {
-      if (offset >= sectionEnd) {
-        throw const WasmRuntimeException('Truncated WASM import section');
-      }
-      final String module = readString();
-      final String name = readString();
-      final int kind = readByte();
-      switch (kind) {
-        case 0x00: // func — type index (varint)
-          readLeb128();
-          imports.add((module: module, name: name));
-        case 0x01: // table — elemtype (byte) + limits
-          readByte(); // elemtype
-          final int flags = readByte();
-          readLeb128(); // min
-          if ((flags & 0x01) != 0) readLeb128(); // max
-        case 0x02: // memory — limits
-          final int flags = readByte();
-          readLeb128(); // min
-          if ((flags & 0x01) != 0) readLeb128(); // max
-        case 0x03: // global — valtype (byte) + mutability (byte)
-          readByte(); // valtype
-          readByte(); // mut
-        default:
-          throw WasmRuntimeException('Unsupported WASM import kind: $kind');
-      }
-    }
-
-    return imports;
-  }
-
-  return const [];
-}
-
-class _TrapBuffer {
-  final List<ffi.Pointer<ffi.Char>> _ptrs = <ffi.Pointer<ffi.Char>>[];
-  int? _lastAddress;
-  Object? lastCause;
-  StackTrace? lastStackTrace;
-
-  ffi.Pointer<ffi.Char> record(String message, {Object? cause, StackTrace? stackTrace}) {
-    final ffi.Pointer<ffi.Char> ptr = Wasm3Bindings.allocString(message);
-    _ptrs.add(ptr);
-    _lastAddress = ptr.address;
-    lastCause = cause;
-    lastStackTrace = stackTrace;
-    return ptr;
-  }
-
-  bool matches(M3Result result) => _lastAddress != null && result.address == _lastAddress;
-
-  void clear() {
-    for (final ffi.Pointer<ffi.Char> ptr in _ptrs) {
-      calloc.free(ptr);
-    }
-    _ptrs.clear();
-    _lastAddress = null;
-    lastCause = null;
-    lastStackTrace = null;
-  }
-}
-
-class _CallbackEntry {
-  const _CallbackEntry({
-    required this.fn,
-    required this.onLog,
-    required this.name,
-    required this.trapBuffer,
-  });
-
-  final Function? fn;
-  final void Function(String message)? onLog;
-  final String name;
-  final _TrapBuffer trapBuffer;
 }

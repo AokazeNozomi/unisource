@@ -61,6 +61,7 @@ val sharedMain = listOf(
     "kotlin/protocol/ReverseRequestTracker.kt",
     "kotlin/protocol/Wire.kt",
     "kotlin/protocol/Worker.kt",
+    "kotlin/protocol/WorkerOps.kt",
     "kotlin/protocol/WorkerOptions.kt",
     "kotlin/protocol/WorkerPackageStore.kt",
     "kotlin/protocol/WorkerPlatform.kt",

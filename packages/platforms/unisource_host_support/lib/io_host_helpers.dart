@@ -9,7 +9,7 @@ import 'package:js_source_runtime/js_source_runtime.dart' show probeJsRuntimeLim
 import 'package:mangayomi_plugin_loader/mangayomi_plugin_loader.dart';
 import 'package:paperback_plugin_loader/paperback_plugin_loader.dart';
 import 'package:path/path.dart' as p;
-import 'package:unisource_platform_interface/in_app_webview.dart';
+import 'package:unisource_host_support/in_app_webview.dart';
 import 'package:unisource_platform_interface/unisource_platform_interface.dart';
 import 'package:unisource_runner/unisource_runner.dart';
 

@@ -10,7 +10,7 @@ import 'dart:io';
 import 'package:ffigen/ffigen.dart';
 import 'package:logging/logging.dart';
 
-const _assetId = 'package:unisource_ios/source_runtime_ios';
+const _assetId = 'package:unisource_ios/unisource_ios';
 const _preamble = '''
 // AUTO GENERATED FILE, DO NOT EDIT. Regenerate with `dart run tool/ffigen.dart`.
 // ignore_for_file: type=lint, unused_import, unused_element

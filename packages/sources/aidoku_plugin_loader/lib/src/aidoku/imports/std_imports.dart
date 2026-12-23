@@ -3,7 +3,16 @@ import 'dart:typed_data';
 
 import 'package:aidoku_plugin_loader/src/aidoku/libs/host_store.dart';
 import 'package:aidoku_plugin_loader/src/aidoku/libs/import_context.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
+
+bool _aidokuDateLocalesInitialized = false;
+
+void _ensureAidokuDateLocales() {
+  if (_aidokuDateLocalesInitialized) return;
+  _aidokuDateLocalesInitialized = true;
+  initializeDateFormatting();
+}
 
 /// `std` module host imports.
 Map<String, Function> buildStdImports(ImportContext ctx) {
@@ -51,11 +60,17 @@ Map<String, Function> buildStdImports(ImportContext ctx) {
 
       DateTime? parsed;
       if (format.isNotEmpty) {
+        _ensureAidokuDateLocales();
         // Use intl DateFormat with the provided format string (Unicode TR35/ICU).
         final String? intlLocale = locale.isNotEmpty ? locale : null;
         try {
           final df = DateFormat(format, intlLocale);
-          parsed = df.parseLoose(dateStr.trim());
+          final String trimmedDate = dateStr.trim();
+          try {
+            parsed = df.parseStrict(trimmedDate);
+          } on FormatException {
+            parsed = df.parseLoose(trimmedDate);
+          }
         } on FormatException {
           // Format didn't match — try ISO fallback.
           parsed = tryParseDate(dateStr);

@@ -8,9 +8,9 @@ import 'package:unisource_android/src/app_foreground.dart';
 import 'package:unisource_android/src/paperback_backend.dart';
 import 'package:unisource_android/src/quickjs_native_library.dart';
 import 'package:unisource_android/src/tachi_backend.dart';
-import 'package:unisource_platform_interface/in_app_webview.dart';
-import 'package:unisource_platform_interface/io.dart';
-import 'package:unisource_platform_interface/io_host_helpers.dart';
+import 'package:unisource_host_support/in_app_webview.dart';
+import 'package:unisource_host_support/io.dart';
+import 'package:unisource_host_support/io_host_helpers.dart';
 import 'package:unisource_platform_interface/unisource_platform_interface.dart';
 import 'package:unisource_runner/unisource_runner.dart';
 

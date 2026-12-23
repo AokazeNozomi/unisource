@@ -2,9 +2,6 @@ package unisource.tachi.protocol
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
-import unisource.tachi.extensions.ArtifactException
-import unisource.tachi.extensions.HostOwnership
-import unisource.tachi.extensions.UnsupportedApiException
 import unisource.tachi.host.HostInjekt
 import unisource.tachi.host.HostOperationException
 import unisource.tachi.host.OperationContext
@@ -362,7 +359,11 @@ class Worker(
                 throw WorkerError(ErrorCode.CANCELLED, "cancelled")
             }
             ok = runBlocking(job) {
-                if (env != null) PackageScope.bind(env) { runOp(task) } else runOp(task)
+                if (env != null) {
+                    PackageScope.bind(env) { WorkerOps.runOp(task, packages, browser) }
+                } else {
+                    WorkerOps.runOp(task, packages, browser)
+                }
             }
         } catch (t: Throwable) {
             failure = t
@@ -371,6 +372,7 @@ class Worker(
             // check can fire here, so mapping the error and writing the reply cannot be interrupted.
             guard.close()
             task.detachGuard()
+            task.thread = null
             env?.currentOperation = null
             Thread.interrupted()
         }
@@ -398,81 +400,6 @@ class Worker(
             pump(task.packageId)
         }
     }
-
-    private suspend fun runOp(task: OpTask): ByteArray {
-        val p = task.frame.payload ?: Wire.EMPTY_BYTES
-        val state = if (task.op.requiresLoaded) requireLoaded(task.packageId) else null
-        return when (task.op) {
-            WorkerOp.ARTIFACT_PREPARE -> Wire.encode(prepare(Wire.decode(p, task.op.wire)))
-            WorkerOp.PACKAGE_LOAD -> Wire.encode(load(task.packageId, Wire.decode(p, task.op.wire)))
-            WorkerOp.PACKAGE_UNLOAD -> {
-                packages.unload(task.packageId)
-                Wire.EMPTY_BYTES
-            }
-            WorkerOp.SETTINGS_UPDATE -> {
-                state!!.pkg.environment.replaceSettings(Wire.decode<SettingsUpdateRequest>(p, task.op.wire).settings.toHostSettings())
-                Wire.EMPTY_BYTES
-            }
-            WorkerOp.SEARCH -> {
-                val req = Wire.decode<SearchRequest>(p, task.op.wire)
-                if (req.source.packageId.isEmpty() || req.source.sourceId.isEmpty()) {
-                    throw ProtocolViolation("search is missing source packageId or sourceId")
-                }
-                task.sourceId = req.source.sourceId
-                Wire.encode(state!!.ops.search(req))
-            }
-            WorkerOp.DETAILS -> {
-                val req = Wire.decode<DetailsRequest>(p, task.op.wire)
-                if (req.source.packageId.isEmpty() || req.source.sourceId.isEmpty() || req.ref.mangaId.isEmpty()) {
-                    throw ProtocolViolation("details is missing required source or ref fields")
-                }
-                task.sourceId = req.source.sourceId
-                Wire.encode(state!!.ops.details(req))
-            }
-            WorkerOp.BROWSE -> {
-                val req = Wire.decode<BrowseRequest>(p, task.op.wire)
-                if (req.source.packageId.isEmpty() || req.source.sourceId.isEmpty()) {
-                    throw ProtocolViolation("browse is missing source packageId or sourceId")
-                }
-                task.sourceId = req.source.sourceId
-                Wire.encode(state!!.ops.browse(req))
-            }
-            WorkerOp.PAGE_LIST -> {
-                val req = Wire.decode<PageListRequest>(p, task.op.wire)
-                if (req.source.packageId.isEmpty() || req.source.sourceId.isEmpty() || req.chapter.chapterId.isEmpty()) {
-                    throw ProtocolViolation("page_list is missing required source or chapter fields")
-                }
-                task.sourceId = req.source.sourceId
-                Wire.encode(state!!.ops.pageList(req))
-            }
-            WorkerOp.FILTERS -> {
-                val req = Wire.decode<FiltersRequest>(p, task.op.wire)
-                if (req.source.packageId.isEmpty() || req.source.sourceId.isEmpty()) {
-                    throw ProtocolViolation("filters is missing source packageId or sourceId")
-                }
-                task.sourceId = req.source.sourceId
-                Wire.encode(state!!.ops.filters(req))
-            }
-            WorkerOp.DISPOSE -> {
-                val request = Wire.decode<DisposeRequest>(p, task.op.wire)
-                task.sourceId = request.source.sourceId.ifEmpty { null }
-                state!!.ops.dispose(request)
-                if (request.handlesOrNull == null) browser.sourceSessionClosed(state.pkg.environment, request.source.sourceId)
-                Wire.EMPTY_BYTES
-            }
-            WorkerOp.HANDSHAKE, WorkerOp.SHUTDOWN -> error("${task.op.wire} is answered on the frame reader")
-        }
-    }
-
-    private fun requireLoaded(packageId: String): WorkerPackageStore.LoadedState =
-        packages.requireLoaded(packageId)
-
-    // --- operations --------------------------------------------------------------------------
-
-    private fun prepare(request: ArtifactPrepareRequest): ArtifactPrepareResponse = packages.prepare(request)
-
-    private fun load(packageId: String, request: PackageLoadRequest): PackageLoadResponse =
-        packages.load(packageId, request)
 
     // --- reverse requests (KTD20) --------------------------------------------------------------
 
@@ -510,51 +437,14 @@ class Worker(
     // --- replies ---------------------------------------------------------------------------------
 
     private fun reply(request: Frame, ok: ByteArray) {
-        val frame = Frame(v = Wire.VERSION, t = FrameType.RES, id = request.id, gen = generation, ok = ok)
         synchronized(writeLock) {
-            val encoded = frame.encode()
-            if (encoded.size > maxFrameBytes) {
-                val errFrame = Frame(
-                    v = Wire.VERSION,
-                    t = FrameType.RES,
-                    id = request.id,
-                    gen = generation,
-                    err = WorkerError(ErrorCode.SOURCE_ERROR, "reply of ${encoded.size} bytes exceeds the $maxFrameBytes-byte frame limit").toProto(),
-                )
-                Wire.writeLengthPrefixed(output, errFrame.encode())
-            } else {
-                Wire.writeLengthPrefixed(output, encoded)
-            }
+            WorkerOps.writeReply(output, request, generation, maxFrameBytes, ok)
         }
     }
 
     private fun replyError(request: Frame, error: WorkerError) {
         synchronized(writeLock) {
-            val frame = Frame(v = Wire.VERSION, t = FrameType.RES, id = request.id, gen = generation, err = error.toProto())
-            val encoded = frame.encode()
-            if (encoded.size > maxFrameBytes) {
-                val budget = maxOf(64, maxFrameBytes - 256)
-                val truncated = WorkerError(
-                    error.code,
-                    (error.message ?: error.code).take(budget) + " [truncated]",
-                    error.operation,
-                )
-                val fallback = Frame(v = Wire.VERSION, t = FrameType.RES, id = request.id, gen = generation, err = truncated.toProto()).encode()
-                if (fallback.size <= maxFrameBytes) {
-                    Wire.writeLengthPrefixed(output, fallback)
-                } else {
-                    val minimal = Frame(
-                        v = Wire.VERSION,
-                        t = FrameType.RES,
-                        id = request.id,
-                        gen = generation,
-                        err = WorkerError(error.code, "error reply exceeded $maxFrameBytes-byte frame limit").toProto(),
-                    ).encode()
-                    Wire.writeLengthPrefixed(output, minimal)
-                }
-            } else {
-                Wire.writeLengthPrefixed(output, encoded)
-            }
+            WorkerOps.writeErrorReply(output, request, generation, maxFrameBytes, error)
         }
     }
 
@@ -580,31 +470,6 @@ class Worker(
         }
 
         /** Maps a failure to a protocol error (KTD4 error codes; distinct host errors per U3). */
-        fun mapError(t: Throwable, task: OperationContext?): WorkerError {
-            if (t is WorkerError) return t
-            if (task?.isCancelled == true) return WorkerError(ErrorCode.CANCELLED, "cancelled")
-            if (t is ArtifactException) return WorkerError(ErrorCode.ARTIFACT_INCOMPATIBLE, t.message ?: "artifact rejected", cause = t)
-            if (t is UnsupportedApiException) return WorkerError(ErrorCode.UNSUPPORTED_API, t.message ?: "unsupported API", cause = t)
-            if (t is ProtocolViolation) return WorkerError(ErrorCode.PROTOCOL_VIOLATION, t.message ?: "bad payload", cause = t)
-            // A host failure recorded during the operation wins even if extension code wrapped it.
-            val recorded = (task as? OpTask)?.hostFailures?.firstOrNull()
-            for (candidate in listOfNotNull(recorded) + generateSequence(t) { it.cause }.take(16).toList()) {
-                hostError(candidate)?.let { return it }
-            }
-            val root = generateSequence(t) { it.cause }.take(16).last()
-            val message = if (root === t) "${t.javaClass.simpleName}: ${t.message}" else "${t.javaClass.simpleName}: ${t.message} (cause ${root.javaClass.simpleName}: ${root.message})"
-            return WorkerError(ErrorCode.SOURCE_ERROR, message, cause = t)
-        }
-
-        private fun hostError(t: Throwable): WorkerError? = when (t) {
-            is WorkerError -> t.takeIf { it.code != ErrorCode.CANCELLED }
-            is HostOperationException -> WorkerError(t.code, t.message ?: t.code, t.operation, t)
-            is unisource.tachi.shim.UnsupportedHostApi -> WorkerError(ErrorCode.CAPABILITY_UNAVAILABLE, t.message ?: "unsupported", "host.api:${t.api()}", t)
-            is NoClassDefFoundError, is ClassNotFoundException -> {
-                val name = (t.message ?: "").replace('/', '.').substringBefore(' ')
-                if (HostOwnership.isHostOwned(name)) WorkerError(ErrorCode.CAPABILITY_UNAVAILABLE, "missing host class $name", "host.class:$name", t) else null
-            }
-            else -> null
-        }
+        fun mapError(t: Throwable, task: OperationContext?): WorkerError = WorkerOps.mapError(t, task)
     }
 }

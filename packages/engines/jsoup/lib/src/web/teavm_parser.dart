@@ -4,7 +4,7 @@ import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
 import 'package:jsoup/src/html_parser.dart';
-import 'package:jsoup/teavm.dart';
+import 'package:jsoup/src/web/teavm_bundle.dart';
 
 /// Whether the TeaVM Jsoup bridge has been loaded into `globalThis`.
 bool _teaVmLoaded = false;

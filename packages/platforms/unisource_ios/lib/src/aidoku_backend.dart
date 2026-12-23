@@ -64,7 +64,7 @@ void _openFromBundle(AidokuNativeLibrary library) {
 
 /// The Aidoku source backend registered on iOS.
 final class IosAidokuBackend {
-  IosAidokuBackend._(this.aidoku) {
+  IosAidokuBackend._(this.aidoku, BackgroundGate? gate) : _gate = gate ?? BackgroundGate() {
     provider = _gate.provider(aidoku);
   }
 
@@ -78,8 +78,8 @@ final class IosAidokuBackend {
   /// packages and sessions delegate to [aidoku]'s.
   late final SourceProvider provider;
 
-  /// The shared backgrounding gate (`source_runtime`).
-  final BackgroundGate _gate = BackgroundGate();
+  /// The shared backgrounding gate (`unisource_api`).
+  final BackgroundGate _gate;
   AppLifecycleListener? _lifecycle;
 
   /// Admits [aidoku] after checking that every library in
@@ -92,6 +92,7 @@ final class IosAidokuBackend {
   static SourceOutcome<IosAidokuBackend> register(
     SourceProvider aidoku, {
     NativeLibraryLoader loadLibrary = _openFromBundle,
+    BackgroundGate? gate,
   }) {
     if (aidoku.ecosystem != ecosystem) {
       return SourceFailed<IosAidokuBackend>(
@@ -107,7 +108,7 @@ final class IosAidokuBackend {
         );
       }
     }
-    return SourceSuccess<IosAidokuBackend>(IosAidokuBackend._(aidoku));
+    return SourceSuccess<IosAidokuBackend>(IosAidokuBackend._(aidoku, gate));
   }
 
   /// Whether the app is treated as backgrounded.

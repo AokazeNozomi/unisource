@@ -19,8 +19,6 @@ dependencies:
     path: ../../engines/quickjs
   unisource_api:
     path: ../../unisource_api
-  unisource_runner:
-    path: ../../unisource_runner
 
 dev_dependencies:
   app_lints:

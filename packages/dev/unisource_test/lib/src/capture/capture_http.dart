@@ -61,14 +61,14 @@ Directory? _runtimeRootFromPackageConfig(Directory dir) {
   if (!config.existsSync()) return null;
   final decoded = jsonDecode(config.readAsStringSync()) as Map<String, Object?>;
   for (final Object? entry in decoded['packages'] as List<Object?>? ?? const <Object?>[]) {
-    if (entry is Map<String, Object?> && entry['name'] == 'source_runtime') {
+    if (entry is Map<String, Object?> && entry['name'] == 'unisource_runner') {
       final rawUri = entry['rootUri'] as String?;
       if (rawUri == null) return null;
       final Uri uri = Uri.parse(rawUri);
       final String pkgDir = uri.isScheme('file')
           ? uri.toFilePath()
           : p.normalize(p.join(dir.path, '.dart_tool', Uri.decodeFull(rawUri)));
-      return Directory(p.normalize(p.join(pkgDir, '..', '..', '..')));
+      return Directory(p.normalize(p.join(pkgDir, '..', '..')));
     }
   }
   return null;

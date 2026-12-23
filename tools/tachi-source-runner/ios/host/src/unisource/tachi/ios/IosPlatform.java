@@ -70,11 +70,11 @@ final class IosPlatform implements WorkerPlatform {
                 synchronized (JavaTimer.this) {
                     if (disarmed || fired) return;
                     fired = true;
-                    // Interrupt while holding the monitor so once disarm() returns,
-                    // this span can never interrupt the thread during a later operation.
+                    // Interrupt and run cooperative cancellation while holding the monitor
+                    // so once disarm() returns, this span can never affect a later operation.
                     thread.interrupt();
+                    onExpire.run();
                 }
-                onExpire.run();
             }
         }
 

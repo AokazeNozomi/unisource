@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:meta/meta.dart';
+import 'package:unisource_api/unisource_api.dart' show defaultEnvironmentAllowlist, scrubEnvironmentMap;
+
+export 'package:unisource_api/unisource_api.dart' show defaultEnvironmentAllowlist;
 
 /// How to start a worker process.
 @immutable
@@ -46,38 +49,18 @@ abstract interface class WorkerProcess {
 /// control process creation.
 typedef WorkerLauncher = Future<WorkerProcess> Function(WorkerSpec spec);
 
-/// Variables a worker may inherit from the parent environment. Everything
-/// else (tokens, home and backup paths, proxies with credentials) is dropped.
-/// `SystemRoot` and `windir` are required for Windows processes to start.
-const List<String> defaultEnvironmentAllowlist = <String>[
-  'SystemRoot',
-  'windir',
-  'TEMP',
-  'TMP',
-  'TMPDIR',
-  'LANG',
-  'LC_ALL',
-  'LC_CTYPE',
-  'TZ',
-];
-
 /// Builds a scrubbed worker environment: allowlisted parent variables plus
 /// [extra]. Lookups are case-insensitive on Windows, like the OS.
 Map<String, String> scrubbedEnvironment({
   Map<String, String> extra = const <String, String>{},
   Iterable<String> allow = defaultEnvironmentAllowlist,
   Map<String, String>? parent,
-}) {
-  final Map<String, String> source = parent ?? Platform.environment;
-  final byUpper = <String, String>{
-    for (final MapEntry<String, String> e in source.entries) e.key.toUpperCase(): e.value,
-  };
-  return <String, String>{
-    for (final String name in allow)
-      if (Platform.isWindows ? byUpper[name.toUpperCase()] : source[name] case final String value) name: value,
-    ...extra,
-  };
-}
+}) => scrubEnvironmentMap(
+  parent: parent ?? Platform.environment,
+  extra: extra,
+  allow: allow,
+  caseInsensitive: Platform.isWindows,
+);
 
 /// Launches [spec] with `dart:io`, never inheriting the parent environment.
 Future<WorkerProcess> launchWorkerProcess(WorkerSpec spec) async {

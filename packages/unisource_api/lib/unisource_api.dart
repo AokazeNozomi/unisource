@@ -15,4 +15,5 @@ export 'src/contracts/runtime_config.dart';
 export 'src/contracts/source.dart';
 export 'src/contracts/supervisor_limits.dart';
 export 'src/contracts/unisource_session.dart';
+export 'src/environment_scrub.dart';
 export 'src/redaction.dart';

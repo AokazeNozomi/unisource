@@ -311,11 +311,20 @@ abstract class UnisourceLoader {
           case SourceSuccess<List<UnisourceSession>>(:final List<UnisourceSession> value):
             if (cached == null) {
               final Uint8List? downloaded = bytesOutcome.valueOrNull;
-              if (downloaded != null) cache?.put(entry.cacheKey, downloaded);
+              if (downloaded != null) {
+                try {
+                  cache?.put(entry.cacheKey, downloaded);
+                } on Object {
+                  // Best-effort cache write; keep opened sessions usable without leaking them.
+                }
+              }
             }
             sessions.addAll(value);
           case SourceFailed<List<UnisourceSession>>(:final SourceFailure failure):
-            if (cached != null) cache?.remove(entry.cacheKey);
+            final bool evictCached =
+                cached != null &&
+                (failure is ArtifactIncompatibleFailure || failure is TrustFailure || failure is UnsupportedApiFailure);
+            if (evictCached) cache?.remove(entry.cacheKey);
             reportFailure(failure);
         }
       } on Exception catch (e) {

@@ -213,7 +213,7 @@ final class BundledRuntime {
 
   static String get assetDirectory {
     final String bundle = File(Platform.resolvedExecutable).parent.path;
-    return '$bundle/Frameworks/App.framework/flutter_assets/packages/source_runtime_ios/runtime';
+    return '$bundle/Frameworks/App.framework/flutter_assets/packages/unisource_ios/runtime';
   }
 
   /// Recreates `java.home` under the app's Library directory with symbolic

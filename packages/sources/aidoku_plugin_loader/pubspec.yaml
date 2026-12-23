@@ -22,8 +22,6 @@ dependencies:
     path: ../../engines/quickjs
   unisource_api:
     path: ../../unisource_api
-  unisource_runner:
-    path: ../../unisource_runner
   wasm3:
     path: ../../engines/wasm3
   wasm_runner:
@@ -34,6 +32,8 @@ dev_dependencies:
   app_lints:
     path: ../../dev/app_lints
   checks: ^0.3.0
+  unisource_runner:
+    path: ../../unisource_runner
   unisource_test:
     path: ../../dev/unisource_test
   test: ^1.24.0

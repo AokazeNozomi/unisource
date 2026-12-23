@@ -28,6 +28,8 @@ dependencies:
     path: ../../sources/tachi_plugin_loader
   unisource_api:
     path: ../../unisource_api
+  unisource_host_support:
+    path: ../unisource_host_support
   unisource_platform_interface:
     path: ../../unisource_platform_interface
   unisource_runner:

@@ -8,14 +8,13 @@ import 'package:mangayomi_plugin_loader/src/catalog/admission.dart';
 import 'package:mangayomi_plugin_loader/src/catalog/catalog.dart';
 import 'package:mangayomi_plugin_loader/src/dart_eval/mangayomi_dart_isolate.dart';
 import 'package:mangayomi_plugin_loader/src/host/extractors/extractor_registry.dart';
+import 'package:mangayomi_plugin_loader/src/host/mangayomi_isolate_host_base.dart';
 import 'package:mangayomi_plugin_loader/src/host/network_client.dart';
 import 'package:mangayomi_plugin_loader/src/host/webview_bridge.dart';
-import 'package:mangayomi_plugin_loader/src/javascript/mangayomi_js_host.dart';
 import 'package:mangayomi_plugin_loader/src/javascript/mangayomi_js_isolate.dart';
 import 'package:mangayomi_plugin_loader/src/mapping/contract_mapper.dart';
 import 'package:mangayomi_plugin_loader/src/models/item_type.dart';
 import 'package:mangayomi_plugin_loader/src/models/m_manga.dart';
-import 'package:mangayomi_plugin_loader/src/models/m_source.dart';
 import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
 import 'package:unisource_runner/unisource_runner.dart';
 
@@ -280,40 +279,32 @@ final class MangayomiSourceProvider implements SourceProvider {
     );
 
     final Duration? maxPauseBudget = interactionTimeout == null ? null : interactionTimeout! * 2;
-    final _MangayomiWorkerAdapter adapter = await switch (entry.language) {
-      MangayomiSourceLanguage.javascript => () async {
-        final MangayomiJsIsolateHost jsHost = await MangayomiJsIsolateHost.spawn(
-          limits: limits,
-          http: mangayomiHttp,
-          browser: browser,
-          extractors: extractors,
-          hlsProxyResolver: hlsProxyResolver,
-          maxPauseBudget: maxPauseBudget,
-          onLog: onLog,
-          onSecret: onSecret,
-        );
-        pauseWorkerDeadline = jsHost.pauseDeadline;
-        resumeWorkerDeadline = jsHost.resumeDeadline;
-        return _JsWorkerAdapter(jsHost);
-      }(),
-      MangayomiSourceLanguage.dart => () async {
-        final MangayomiDartIsolateHost dartHost = await MangayomiDartIsolateHost.spawn(
-          limits: limits,
-          http: mangayomiHttp,
-          browser: browser,
-          extractors: extractors,
-          hlsProxyResolver: hlsProxyResolver,
-          maxPauseBudget: maxPauseBudget,
-          onLog: onLog,
-          onSecret: onSecret,
-        );
-        pauseWorkerDeadline = dartHost.pauseDeadline;
-        resumeWorkerDeadline = dartHost.resumeDeadline;
-        return _DartWorkerAdapter(dartHost);
-      }(),
+    final MangayomiIsolateHostBase worker = switch (entry.language) {
+      MangayomiSourceLanguage.javascript => await MangayomiJsIsolateHost.spawn(
+        limits: limits,
+        http: mangayomiHttp,
+        browser: browser,
+        extractors: extractors,
+        hlsProxyResolver: hlsProxyResolver,
+        maxPauseBudget: maxPauseBudget,
+        onLog: onLog,
+        onSecret: onSecret,
+      ),
+      MangayomiSourceLanguage.dart => await MangayomiDartIsolateHost.spawn(
+        limits: limits,
+        http: mangayomiHttp,
+        browser: browser,
+        extractors: extractors,
+        hlsProxyResolver: hlsProxyResolver,
+        maxPauseBudget: maxPauseBudget,
+        onLog: onLog,
+        onSecret: onSecret,
+      ),
     };
+    pauseWorkerDeadline = worker.pauseDeadline;
+    resumeWorkerDeadline = worker.resumeDeadline;
 
-    final SourceOutcome<MangayomiLoadedInfo> loaded = await adapter.load(
+    final SourceOutcome<MangayomiLoadedInfo> loaded = await worker.load(
       bytes: bytes,
       binding: artifact.binding,
       source: entry.toMSource(),
@@ -323,12 +314,12 @@ final class MangayomiSourceProvider implements SourceProvider {
     );
     switch (loaded) {
       case SourceFailed<MangayomiLoadedInfo>(:final SourceFailure failure):
-        await adapter.close();
+        await worker.close();
         return SourceFailed<SourcePackage>(failure);
       case SourceSuccess<MangayomiLoadedInfo>(value: final MangayomiLoadedInfo info):
         final bool usesWebView = _mentions(bytes, 'evaluateJavascriptViaWebview');
         final bool needsBrowser = entry.hasCloudflare || usesWebView;
-        final pkg = _MangayomiPackage(adapter, entry.packageId, settings.revision);
+        final pkg = _MangayomiPackage(worker, entry.packageId, settings.revision);
         final session = MangayomiSourceSession._(
           package: pkg,
           entry: entry,
@@ -608,7 +599,7 @@ final class MangayomiSourceSession implements ReaderSourceSession {
 final class _MangayomiPackage implements SourcePackage {
   _MangayomiPackage(this.worker, this.packageId, this.settingsRevision);
 
-  final _MangayomiWorkerAdapter worker;
+  final MangayomiIsolateHostBase worker;
 
   @override
   final String packageId;
@@ -627,176 +618,4 @@ final class _MangayomiPackage implements SourcePackage {
     _closed = true;
     await worker.close();
   }
-}
-
-abstract interface class _MangayomiWorkerAdapter {
-  Future<SourceOutcome<MangayomiLoadedInfo>> load({
-    required Uint8List bytes,
-    required ArtifactBinding binding,
-    required MSource source,
-    required String sourceId,
-    required SettingsSnapshot settings,
-    CancellationToken? cancel,
-  });
-  Future<SourceOutcome<void>> updateSettings(SettingsSnapshot settings, {CancellationToken? cancel});
-  Future<SourceOutcome<Map<String, String>>> getHeaders(String url, {CancellationToken? cancel});
-  Future<SourceOutcome<MPages>> getPopular(int page, {CancellationToken? cancel});
-  Future<SourceOutcome<MPages>> getLatestUpdates(int page, {CancellationToken? cancel});
-  Future<SourceOutcome<MPages>> search(String query, int page, List<Object?> filters, {CancellationToken? cancel});
-  Future<SourceOutcome<MManga>> getDetail(String url, {CancellationToken? cancel});
-  Future<SourceOutcome<List<MPageUrl>>> getPageList(String url, {CancellationToken? cancel});
-  Future<SourceOutcome<List<MVideo>>> getVideoList(String url, {CancellationToken? cancel});
-  Future<SourceOutcome<String>> getHtmlContent(String name, String url, {CancellationToken? cancel});
-  Future<SourceOutcome<String>> cleanHtmlContent(String html, {CancellationToken? cancel});
-  Future<SourceOutcome<List<Object?>>> getFilterList({CancellationToken? cancel});
-  Future<SourceOutcome<List<SourcePreference>>> getSourcePreferences({CancellationToken? cancel});
-  Future<void> close();
-}
-
-final class _JsWorkerAdapter implements _MangayomiWorkerAdapter {
-  _JsWorkerAdapter(this._host);
-
-  final MangayomiJsIsolateHost _host;
-
-  @override
-  Future<SourceOutcome<MangayomiLoadedInfo>> load({
-    required Uint8List bytes,
-    required ArtifactBinding binding,
-    required MSource source,
-    required String sourceId,
-    required SettingsSnapshot settings,
-    CancellationToken? cancel,
-  }) => _host.load(
-    bytes: bytes,
-    binding: binding,
-    source: source,
-    sourceId: sourceId,
-    settings: settings,
-    cancel: cancel,
-  );
-
-  @override
-  Future<SourceOutcome<void>> updateSettings(SettingsSnapshot settings, {CancellationToken? cancel}) =>
-      _host.updateSettings(settings, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<Map<String, String>>> getHeaders(String url, {CancellationToken? cancel}) =>
-      _host.getHeaders(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> getPopular(int page, {CancellationToken? cancel}) =>
-      _host.getPopular(page, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> getLatestUpdates(int page, {CancellationToken? cancel}) =>
-      _host.getLatestUpdates(page, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> search(String query, int page, List<Object?> filters, {CancellationToken? cancel}) =>
-      _host.search(query, page, filters, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MManga>> getDetail(String url, {CancellationToken? cancel}) =>
-      _host.getDetail(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<MPageUrl>>> getPageList(String url, {CancellationToken? cancel}) =>
-      _host.getPageList(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<MVideo>>> getVideoList(String url, {CancellationToken? cancel}) =>
-      _host.getVideoList(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<String>> getHtmlContent(String name, String url, {CancellationToken? cancel}) =>
-      _host.getHtmlContent(name, url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<String>> cleanHtmlContent(String html, {CancellationToken? cancel}) =>
-      _host.cleanHtmlContent(html, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<Object?>>> getFilterList({CancellationToken? cancel}) =>
-      _host.getFilterList(cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<SourcePreference>>> getSourcePreferences({CancellationToken? cancel}) =>
-      _host.getSourcePreferences(cancel: cancel);
-
-  @override
-  Future<void> close() => _host.close();
-}
-
-final class _DartWorkerAdapter implements _MangayomiWorkerAdapter {
-  _DartWorkerAdapter(this._host);
-
-  final MangayomiDartIsolateHost _host;
-
-  @override
-  Future<SourceOutcome<MangayomiLoadedInfo>> load({
-    required Uint8List bytes,
-    required ArtifactBinding binding,
-    required MSource source,
-    required String sourceId,
-    required SettingsSnapshot settings,
-    CancellationToken? cancel,
-  }) => _host.load(
-    bytes: bytes,
-    binding: binding,
-    source: source,
-    sourceId: sourceId,
-    settings: settings,
-    cancel: cancel,
-  );
-
-  @override
-  Future<SourceOutcome<void>> updateSettings(SettingsSnapshot settings, {CancellationToken? cancel}) =>
-      _host.updateSettings(settings, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<Map<String, String>>> getHeaders(String url, {CancellationToken? cancel}) =>
-      _host.getHeaders(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> getPopular(int page, {CancellationToken? cancel}) =>
-      _host.getPopular(page, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> getLatestUpdates(int page, {CancellationToken? cancel}) =>
-      _host.getLatestUpdates(page, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MPages>> search(String query, int page, List<Object?> filters, {CancellationToken? cancel}) =>
-      _host.search(query, page, filters, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<MManga>> getDetail(String url, {CancellationToken? cancel}) =>
-      _host.getDetail(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<MPageUrl>>> getPageList(String url, {CancellationToken? cancel}) =>
-      _host.getPageList(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<MVideo>>> getVideoList(String url, {CancellationToken? cancel}) =>
-      _host.getVideoList(url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<String>> getHtmlContent(String name, String url, {CancellationToken? cancel}) =>
-      _host.getHtmlContent(name, url, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<String>> cleanHtmlContent(String html, {CancellationToken? cancel}) =>
-      _host.cleanHtmlContent(html, cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<Object?>>> getFilterList({CancellationToken? cancel}) =>
-      _host.getFilterList(cancel: cancel);
-
-  @override
-  Future<SourceOutcome<List<SourcePreference>>> getSourcePreferences({CancellationToken? cancel}) =>
-      _host.getSourcePreferences(cancel: cancel);
-
-  @override
-  Future<void> close() => _host.close();
 }

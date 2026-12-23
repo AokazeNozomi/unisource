@@ -4,17 +4,43 @@ import 'package:mangayomi_plugin_loader/src/models/source_preference.dart';
 
 /// Registers Mangayomi's source preference classes into [interpreter].
 void registerSourcePreferenceBridges(D4rt interpreter) {
+  CheckBoxPreference? asCheckBox(Object? v) => switch (unwrapBridged(v)) {
+    final CheckBoxPreference p => p,
+    final SourcePreference s => s.checkBoxPreference,
+    _ => null,
+  };
+  SwitchPreferenceCompat? asSwitch(Object? v) => switch (unwrapBridged(v)) {
+    final SwitchPreferenceCompat p => p,
+    final SourcePreference s => s.switchPreferenceCompat,
+    _ => null,
+  };
+  ListPreference? asList(Object? v) => switch (unwrapBridged(v)) {
+    final ListPreference p => p,
+    final SourcePreference s => s.listPreference,
+    _ => null,
+  };
+  MultiSelectListPreference? asMultiSelect(Object? v) => switch (unwrapBridged(v)) {
+    final MultiSelectListPreference p => p,
+    final SourcePreference s => s.multiSelectListPreference,
+    _ => null,
+  };
+  EditTextPreference? asEditText(Object? v) => switch (unwrapBridged(v)) {
+    final EditTextPreference p => p,
+    final SourcePreference s => s.editTextPreference,
+    _ => null,
+  };
+
   final sourcePrefBridge = BridgedClass(
     nativeType: SourcePreference,
     name: 'SourcePreference',
     constructors: <String, BridgedConstructorCallable>{
       '': (InterpreterVisitor _, List<Object?> _, Map<String, Object?> named) => SourcePreference(
         key: unwrapBridged(named['key'])?.toString(),
-        checkBoxPreference: unwrapBridged(named['checkBoxPreference']) as CheckBoxPreference?,
-        switchPreferenceCompat: unwrapBridged(named['switchPreferenceCompat']) as SwitchPreferenceCompat?,
-        listPreference: unwrapBridged(named['listPreference']) as ListPreference?,
-        multiSelectListPreference: unwrapBridged(named['multiSelectListPreference']) as MultiSelectListPreference?,
-        editTextPreference: unwrapBridged(named['editTextPreference']) as EditTextPreference?,
+        checkBoxPreference: asCheckBox(named['checkBoxPreference']),
+        switchPreferenceCompat: asSwitch(named['switchPreferenceCompat']),
+        listPreference: asList(named['listPreference']),
+        multiSelectListPreference: asMultiSelect(named['multiSelectListPreference']),
+        editTextPreference: asEditText(named['editTextPreference']),
       ),
     },
     getters: <String, BridgedInstanceGetterAdapter>{

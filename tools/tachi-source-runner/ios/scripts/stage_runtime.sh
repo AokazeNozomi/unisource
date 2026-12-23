@@ -142,5 +142,5 @@ if ((!test)); then
     echo "shipping payload contains fixtures or test data" >&2; exit 1
   fi
 fi
-log "staged $(grep -c '^home' "$dest/layout.txt") java.home files, $(grep -c '^classpath' "$dest/layout.txt") class path JARs," \
-  "$(grep -c '^fixture' "$dest/layout.txt") fixtures, $(grep -c '^data' "$dest/layout.txt") test data files (stamp $stamp)"
+log "staged $(grep -c '^home' "$dest/layout.txt" || true) java.home files, $(grep -c '^classpath' "$dest/layout.txt" || true) class path JARs," \
+  "$(grep -c '^fixture' "$dest/layout.txt" || true) fixtures, $(grep -c '^data' "$dest/layout.txt" || true) test data files (stamp $stamp)"

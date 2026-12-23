@@ -5,13 +5,13 @@ import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:unisource_api/unisource_api.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_cookies.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_overlay.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_scripts.dart';
-import 'package:unisource_platform_interface/src/browser/in_app_webview_session.dart';
-import 'package:unisource_platform_interface/src/browser_config.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_cookies.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_overlay.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_scripts.dart';
+import 'package:unisource_host_support/src/browser/in_app_webview_session.dart';
+import 'package:unisource_platform_interface/unisource_platform_interface.dart';
 
-export 'package:unisource_platform_interface/src/browser_config.dart' show InAppWebViewBrowserConfig;
+export 'package:unisource_platform_interface/unisource_platform_interface.dart' show InAppWebViewBrowserConfig;
 
 export 'in_app_webview_session.dart' show InAppWebViewBrowserSession;
 

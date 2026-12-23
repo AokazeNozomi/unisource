@@ -15,6 +15,18 @@ external JSPromise<JSObject> _wasmCompile(JSAny bytes);
 @JS('WebAssembly.instantiate')
 external JSPromise<JSObject> _wasmInstantiateModule(JSObject module, JSObject imports);
 
+@JS('WebAssembly.RuntimeError')
+external JSFunction? get _wasmRuntimeErrorCtor;
+
+@JS('Reflect.apply')
+external JSAny? _reflectApply(JSFunction fn, JSAny? thisArg, JSArray<JSAny?> args);
+
+@JS('BigInt')
+external JSBigInt _jsBigInt(JSAny value);
+
+@JS('Number')
+external JSNumber _jsNumber(JSAny value);
+
 @JS('eval')
 external JSAny _jsEval(JSString code);
 
@@ -39,19 +51,9 @@ extension type _WasmMemory._(JSObject _) implements JSObject {
 /// arity, causing a mismatch when using a 12-param Dart wrapper. This factory
 /// creates a variable-arity JS function that captures the Dart bridge and
 /// forwards all `arguments` as a JS array.
-final JSFunction _varArgsFactory = _jsEval(
+JSFunction? _cachedVarArgsFactory;
+JSFunction _getVarArgsFactory() => _cachedVarArgsFactory ??= _jsEval(
   '(function(bridge) { return function() { return bridge(Array.prototype.slice.call(arguments)); }; })'.toJS,
-) as JSFunction;
-
-/// Invokes `Reflect.apply(fn, undefined, args)` and catches JS exceptions
-/// inside JS so `WebAssembly.RuntimeError` traps are classified reliably on
-/// both dart2js and dart2wasm without runtime type checks on JS interop types.
-final JSFunction _callTrapSafeFn = _jsEval(
-  '(function(fn, args) { '
-          'try { return { ok: true, value: Reflect.apply(fn, undefined, args) }; } '
-          'catch (e) { return { ok: false, isTrap: typeof WebAssembly !== "undefined" && e instanceof WebAssembly.RuntimeError, message: String(e), error: e }; } '
-          '})'
-      .toJS,
 ) as JSFunction;
 
 // ---------------------------------------------------------------------------
@@ -74,7 +76,7 @@ JSObject _buildImportObject(Map<String, Map<String, Function>> imports) {
         return _valueToJs(result is Future ? null : result);
       }.toJS;
       // Wrap in a variable-arity JS function via the factory.
-      final jsFn = _varArgsFactory.callAsFunction(null, dartBridge)! as JSFunction;
+      final jsFn = _getVarArgsFactory().callAsFunction(null, dartBridge)! as JSFunction;
       inner.setProperty(fnEntry.key.toJS, jsFn);
     }
     outer.setProperty(moduleEntry.key.toJS, inner);
@@ -86,6 +88,12 @@ const double _maxSafeJsInt = 9007199254740991.0;
 
 Object? _jsToValue(JSAny? v) {
   if (v == null || v.isUndefinedOrNull) return null;
+  if (v.typeofEquals('bigint')) {
+    final String decimal = (v as JSObject).callMethod<JSString>('toString'.toJS).toDart;
+    final int? parsedInt = int.tryParse(decimal);
+    if (parsedInt != null) return parsedInt;
+    return BigInt.tryParse(decimal) ?? _jsNumber(v).toDartDouble;
+  }
   final Object? dart = v.dartify();
   // JS numbers are always doubles. Convert finite safe integer-valued doubles
   // to int because host import functions expect int parameters.
@@ -98,6 +106,7 @@ Object? _jsToValue(JSAny? v) {
 
 JSAny? _valueToJs(Object? v) {
   if (v == null) return null;
+  if (v is BigInt) return _jsBigInt(v.toString().toJS);
   if (v is int) return v.toJS;
   if (v is double) return v.toJS;
   if (v is bool) return v.toJS;
@@ -169,18 +178,16 @@ class WebWasmRunner implements WasmRunner {
     final JSArray<JSAny?> jsArgs = <JSAny?>[
       for (final Object? arg in args) _valueToJs(arg),
     ].toJS;
-    final outcome = _callTrapSafeFn.callAsFunction(null, fn as JSFunction, jsArgs)! as JSObject;
-    final bool ok = (outcome.getProperty('ok'.toJS)! as JSBoolean).toDart;
-    if (ok) {
-      return _jsToValue(outcome.getProperty('value'.toJS));
+    try {
+      return _jsToValue(_reflectApply(fn as JSFunction, null, jsArgs));
+    } on Object catch (e) {
+      final JSFunction? trapCtor = _wasmRuntimeErrorCtor;
+      final bool isTrap = trapCtor != null && e.jsify().instanceof(trapCtor);
+      if (isTrap) {
+        throw WasmTrapException('calling "$name": $e', cause: e);
+      }
+      throw WasmRuntimeException('calling "$name": $e', cause: e);
     }
-    final bool isTrap = (outcome.getProperty('isTrap'.toJS)! as JSBoolean).toDart;
-    final String message = (outcome.getProperty('message'.toJS)! as JSString).toDart;
-    final Object? cause = outcome.getProperty('error'.toJS);
-    if (isTrap) {
-      throw WasmTrapException('calling "$name": $message', cause: cause);
-    }
-    throw WasmRuntimeException('calling "$name": $message', cause: cause);
   }
 
   @override
