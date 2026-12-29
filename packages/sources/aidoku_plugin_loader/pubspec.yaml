@@ -13,7 +13,7 @@ dependencies:
   archive: ^4.0.0
   ffi: ^2.2.0
   http: ^1.2.0
-  image: ^4.5.3
+  image: ^4.15.1
   intl: ^0.20.0
   jsoup:
     path: ../../engines/jsoup
