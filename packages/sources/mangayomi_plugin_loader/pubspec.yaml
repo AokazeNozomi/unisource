@@ -33,7 +33,7 @@ dependencies:
     path: ../../unisource_api
   unisource_runner:
     path: ../../unisource_runner
-  xml: ^7.0.0
+  xml: ^7.4.0
   xpath_selector_html_parser: ^3.0.1
 
   xpath_selector: ^3.0.2
